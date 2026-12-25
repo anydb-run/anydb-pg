@@ -24,10 +24,14 @@ mod op;
 mod scan;
 
 use exists_agg::{ExistsAggCfg, make_exists_partial_agg_fn};
+pub(super) use exists_agg::{
+  ExistsPartialCtx, PkScanPartReq, build_pk_scan_part_opt, collect_part_child_map,
+  plan_exists_partial_agg,
+};
 use op::LeafFn;
 use scan::{
-  PointGetSpec, TableFuncReq, ViewScanReq, build_point_get_exec, build_table_func_exec,
-  build_view_scan_exec,
+  BaseTableScanReq, PointGetSpec, TableFuncReq, ViewScanReq, build_base_table_scan_exec,
+  build_point_get_exec, build_table_func_exec, build_view_scan_exec,
 };
 
 /// Plan artifacts the leaf builder needs: the bound plan and the splitter output.
@@ -78,7 +82,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
   let plan_cell = Rc::new(RefCell::new(Rc::clone(plan_rc)));
   let dir = Rc::clone(&ctx.engine.catalog.dir);
   let engine_rc = Rc::clone(&ctx.engine_rc);
-  let tier2_snapshot = &ctx.engine.tier2;
   let backend_pid = ctx.backend_pid;
   let transition_table_map = ctx.transition_table_map.clone();
 
@@ -223,36 +226,8 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
     }
   }
   // Pre-collect partition child maps per scan node in this query.
-  let mut part_child_map: HashMap<TableId, Vec<TableMeta>> = HashMap::default();
-  let mut part_dir_map: HashMap<TableId, PartitionDirectory> = HashMap::default();
-  for node in plan_ref_scan.node_li.iter() {
-    if let PlanNode::Scan(scan) = node
-      && let Some(meta) = table_map.get(&scan.table_id)
-      && tier2_snapshot.is_partitioned(meta.org_id, meta.db_id, meta.table_id)
-    {
-      let dir_borrow = dir.borrow();
-      let mut stack = tier2_snapshot.partition_child_li(meta.org_id, meta.db_id, meta.table_id);
-      let mut child_li = Vec::new();
-      while let Some(route) = stack.pop() {
-        let child_id = TableId::new(route.table_id);
-        if tier2_snapshot.is_partitioned(meta.org_id, meta.db_id, child_id) {
-          stack.extend(tier2_snapshot.partition_child_li(meta.org_id, meta.db_id, child_id));
-          continue;
-        }
-        if let Some(child) =
-          dir_borrow.table_by_id(org_id, DatabaseId::new(auth.db_id.get()), child_id)
-        {
-          child_li.push(child.meta.clone());
-        }
-      }
-      part_child_map.insert(meta.table_id, child_li);
-      if let Some(part_dir) =
-        tier2_snapshot.partition_directory(meta.org_id, meta.db_id, meta.table_id)
-      {
-        part_dir_map.insert(meta.table_id, part_dir);
-      }
-    }
-  }
+  let (part_child_map, part_dir_map) =
+    collect_part_child_map(engine_rc.as_ref(), &auth, &plan_ref_scan, &table_map);
 
   let pk_plan_cell = Rc::clone(&plan_cell);
   let pk_table_map = Rc::clone(&table_map);
@@ -261,44 +236,17 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
   let pk_transition_table_map = transition_table_map.clone();
   let pk_part_child_map = part_child_map.clone();
   let pk_fn = move |plan: &PlanRef<'_>, id: PlanId| -> ExecResult<Option<PkScanPart<B>>> {
-    let Some(PlanNode::Scan(scan)) = plan.node(id) else {
-      return Ok(None);
-    };
-    let in_transition = pk_transition_table_map
-      .as_ref()
-      .is_some_and(|map| map.contains_key(&scan.table_id));
-    let is_partitioned = pk_part_child_map.contains_key(&scan.table_id);
-    let has_lock = scan_lock_of(plan, id).is_some();
-    if scan.table_id.get() <= SpiTableId::STATIC_MAX || in_transition || is_partitioned || has_lock
-    {
-      return Ok(None);
-    }
-    let Some(meta) = pk_table_map.get(&scan.table_id).cloned() else {
-      return Err(ExecError::Invalid("scanned relation is not in catalog"));
-    };
-    let handle = handle_col(&meta);
-    let store = TableStore::new(meta, handle).map_err(ExecError::from)?;
-    let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
-    let owner = {
-      let guard = pk_plan_cell.borrow();
-      Rc::clone(&guard)
-    };
-    let residual = scan.filter.map(|expr| {
-      Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
-        plan: owner,
-        expr,
-        slot: Rc::new(SlotValue {
-          param_li: pk_param_owned.clone(),
-          ..SlotValue::default()
-        }),
-      })))
-    });
-    Ok(Some(PkScanPart {
-      store,
-      txn: Rc::clone(&pk_txn),
-      projection,
-      residual,
-    }))
+    let owner = Rc::clone(&pk_plan_cell.borrow());
+    build_pk_scan_part_opt(PkScanPartReq {
+      plan,
+      id,
+      plan_owner: &owner,
+      txn: &pk_txn,
+      param_owned: &pk_param_owned,
+      table_map: &pk_table_map,
+      transition_table_map: pk_transition_table_map.as_deref(),
+      part_child_map: &pk_part_child_map,
+    })
   };
   let exists_agg_f = make_exists_partial_agg_fn::<B>(ExistsAggCfg {
     txn: Rc::clone(&txn),
@@ -498,33 +446,22 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
             })?;
             return Ok(Some(exec));
           }
-          let mut table_scan =
-            TableScanExec::new(store, Rc::clone(&txn), projection.clone(), out_ty)
-              .with_sys_col_li(scan.sys_col_li.clone());
-          if let Some((strength, policy)) = scan_lock {
-            table_scan = table_scan.with_lock(strength, policy);
-          }
-          if let Some(used_slot_li) = used_slot_li
-            && used_slot_li.len() < projection.len().saturating_add(scan.sys_col_li.len())
-          {
-            table_scan = table_scan.with_decode_slot_li(used_slot_li);
-          }
-          if !range_hint.range_li.is_empty() {
-            table_scan = table_scan.with_range_li(range_hint.range_li);
-          } else {
-            if let Some(start) = range_hint.start {
-              table_scan = table_scan.with_start(start);
-            }
-            if let Some(stop) = range_hint.stop {
-              table_scan = table_scan.with_stop(stop);
-            }
-          }
-          if range_hint.reverse {
-            table_scan = table_scan.with_reverse(true);
-          }
-          if let Some(limit) = range_hint.limit {
-            table_scan = table_scan.with_limit(limit);
-          }
+          let mut table_scan = build_base_table_scan_exec(BaseTableScanReq {
+            plan,
+            plan_owner: plan_for_leaf,
+            scan_filter: scan.filter,
+            sys_col_li: scan.sys_col_li.clone(),
+            store,
+            txn: Rc::clone(&txn),
+            projection: projection.clone(),
+            out_ty,
+            range_hint,
+            apply_limit: true,
+            used_slot_li,
+            scan_lock,
+            param_owned: &param_owned,
+            effect: &effect,
+          });
           if let Some(child_meta_li) = child_meta_li {
             let pruned_phys_li = part_dir_map.get(&scan.table_id).and_then(|part_dir| {
               prune_partition_phys_li(
@@ -550,18 +487,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
             table_scan = table_scan
               .with_parent_meta(meta.clone())
               .with_store_li(store_li);
-          }
-          if let Some(pred) = residual {
-            table_scan = table_scan.with_residual(pred);
-            if let Some(filter_expr) = scan.filter {
-              let mut filter_slot_li = Vec::new();
-              collect_expr_col(plan, filter_expr, projection.len(), &mut filter_slot_li);
-              filter_slot_li.sort_unstable();
-              filter_slot_li.dedup();
-              if !filter_slot_li.is_empty() {
-                table_scan = table_scan.with_filter_slot_li(filter_slot_li);
-              }
-            }
           }
           Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
             table_scan,
@@ -656,24 +581,22 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
             })?;
             return Ok(Some(exec));
           }
-          let proj_len = projection.len();
-          let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection, out_ty)
-            .with_sys_col_li(scan.sys_col_li.clone());
-          if let Some((strength, policy)) = scan_lock {
-            table_scan = table_scan.with_lock(strength, policy);
-          }
-          if let Some(pred) = residual {
-            table_scan = table_scan.with_residual(pred);
-            if let Some(filter_expr) = scan.filter {
-              let mut filter_slot_li = Vec::new();
-              collect_expr_col(plan, filter_expr, proj_len, &mut filter_slot_li);
-              filter_slot_li.sort_unstable();
-              filter_slot_li.dedup();
-              if !filter_slot_li.is_empty() {
-                table_scan = table_scan.with_filter_slot_li(filter_slot_li);
-              }
-            }
-          }
+          let table_scan = build_base_table_scan_exec(BaseTableScanReq {
+            plan,
+            plan_owner: plan_for_leaf,
+            scan_filter: scan.filter,
+            sys_col_li: scan.sys_col_li.clone(),
+            store,
+            txn: Rc::clone(&txn),
+            projection,
+            out_ty,
+            range_hint: RangeLimitHint::default(),
+            apply_limit: false,
+            used_slot_li: None,
+            scan_lock,
+            param_owned: &param_owned,
+            effect: &effect,
+          });
           Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
             table_scan,
           ))))))

@@ -657,6 +657,7 @@ struct PendingRoutine {
 impl<B: KvStore + Clone + 'static> Drop for EmbedSqlSession<B> {
   fn drop(&mut self) {
     self.rollback_plugin_in_memory();
+    self.rollback_index_undo();
     // A throttled statement may leave a read-row delta pending; report it
     // before the session leaves the worker.
     self.flush_usage();
@@ -767,7 +768,7 @@ pub use output::{
 mod param;
 mod plan_cache;
 mod plan_run;
-mod plane;
+pub(crate) mod plane;
 mod plugin;
 mod portal_exec;
 mod prelude;

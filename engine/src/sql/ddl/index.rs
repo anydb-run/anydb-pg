@@ -11,6 +11,7 @@ use super::{
   index_build::{extract_index_col_name, gin_text_col},
   index_exec::{IndexExecReq, run_index_exec},
   index_expr::compile_index_expr_bytes,
+  index_txn::{TxnIndexBuildReq, run_index_in_txn},
   parse_table::{index_key_supported, unsupported_unique_key},
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,
@@ -20,7 +21,8 @@ use crate::engine::OrgId;
 pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   catalog: &EmbedCatalog,
-  _txn: Option<Rc<Mutex<SqlTxn<B>>>>,
+  txn: Option<Rc<Mutex<SqlTxn<B>>>>,
+  bridge: Option<&BridgeCtx<'_, B>>,
   def: &IndexDef,
   explicit_txn: bool,
 ) -> PgResult<()> {
@@ -336,16 +338,21 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
       ));
     }
   }
-  // Publishing the Public descriptor commits its own catalog transaction and
-  // the online builder commits backfill batches independently, so a user
-  // `ROLLBACK` could not undo a build started inside an explicit transaction
-  // block. Reject every real build there. The `IF NOT EXISTS` no-op above and
-  // `ON ONLY` descriptor publishing still run before this check.
+  // Concurrent builds and HNSW graphs mutate state outside the caller's
+  // `SqlTxn`, so they cannot run inside an explicit transaction block.
   if explicit_txn && !is_only_part {
-    return Err(pg_error(
-      SQLSTATE_ACTIVE_SQL_TRANSACTION,
-      "CREATE INDEX cannot run inside a transaction block",
-    ));
+    if def.concurrently {
+      return Err(pg_error(
+        SQLSTATE_ACTIVE_SQL_TRANSACTION,
+        "CREATE INDEX CONCURRENTLY cannot run inside a transaction block",
+      ));
+    }
+    if is_hnsw {
+      return Err(pg_error(
+        SQLSTATE_ACTIVE_SQL_TRANSACTION,
+        "CREATE INDEX USING hnsw cannot run inside a transaction block",
+      ));
+    }
   }
   let idx_oid = engine
     .alloc_oid(
@@ -482,31 +489,49 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
   } else {
     vec![table_meta.clone()]
   };
-  // Rows are committed in autocommit mode, so every index family and every
-  // partition leaf runs the canonical five-state online build under the
-  // session's cancellation token.
   let fallback_abort = AbortSource::new();
   let abort = temp_owner
     .and_then(|pid| engine.session_cancel_token(pid))
     .unwrap_or_else(|| fallback_abort.token());
-  run_index_exec(IndexExecReq {
-    engine,
-    auth,
-    budget,
-    abort,
-    table_meta: &table_meta,
-    target_meta_li: &target_meta_li,
-    new_index: &new_index,
-    index_name: &index_name,
-    gin_cfg,
-    gin_expression,
-    gin_registrable,
-    is_gin,
-    is_hnsw,
-    hnsw_metric,
-    is_partitioned,
-  })
-  .await?;
+  if explicit_txn {
+    run_index_in_txn(TxnIndexBuildReq {
+      engine,
+      auth,
+      txn,
+      index_undo_li: bridge.map(|bridged| &bridged.index_undo_li),
+      budget,
+      abort,
+      table_meta: &table_meta,
+      target_meta_li: &target_meta_li,
+      new_index: &new_index,
+      index_name: &index_name,
+      gin_cfg,
+      gin_expression,
+      gin_registrable,
+      is_gin,
+      is_partitioned,
+    })
+    .await?;
+  } else {
+    run_index_exec(IndexExecReq {
+      engine,
+      auth,
+      budget,
+      abort,
+      table_meta: &table_meta,
+      target_meta_li: &target_meta_li,
+      new_index: &new_index,
+      index_name: &index_name,
+      gin_cfg,
+      gin_expression,
+      gin_registrable,
+      is_gin,
+      is_hnsw,
+      hnsw_metric,
+      is_partitioned,
+    })
+    .await?;
+  }
   Ok(())
 }
 

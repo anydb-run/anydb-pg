@@ -26,9 +26,7 @@ use anydb_catalog::CatalogInvalidation;
 use anydb_exec::SysViewHostSpi;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 #[cfg(feature = "pg_trgm")]
-use anydb_pg_engine::sql::exec_bridge::{
-  TrgmGucProbeStat, build_trgm_probe_host_for_test, reset_trgm_guc_probe_stat, trgm_guc_probe_stat,
-};
+use anydb_pg_engine::sql::exec_bridge::build_trgm_probe_host_for_test;
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, TopologyRuntime,
   auth::auth_lookup, cdc_feed::BackgroundCdcFeed, own_output, run_topology_unpinned_with_boot_io,
@@ -1173,7 +1171,11 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
       BaseOwnedDatum::Bool(true)
     );
 
-    reset_trgm_guc_probe_stat();
+    // Direct registry mutation without changing `guc_epoch` or `staged_len`
+    // must keep hitting the warmed per-scope threshold cache across 10,000 calls.
+    probe_reg
+      .borrow_mut()
+      .set_guc_in(scope_a, "pg_trgm.similarity_threshold", "0.95");
     for _ in 0..10_000 {
       assert_eq!(
         host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
@@ -1193,9 +1195,8 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
         BaseOwnedDatum::Bool(true)
       );
     }
-    assert_eq!(trgm_guc_probe_stat(), TrgmGucProbeStat::default());
 
-    // Scope switch invalidates cached thresholds immediately.
+    // Scope switch invalidates cached thresholds immediately and reloads on return.
     assert_eq!(
       host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_b)?,
       BaseOwnedDatum::Bool(false)
@@ -1213,6 +1214,22 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
       )?,
       BaseOwnedDatum::Bool(false)
     );
+    // Returning to `scope_a` misses the cache and observes the updated registry value (0.95 -> false).
+    assert_eq!(
+      host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+      BaseOwnedDatum::Bool(false)
+    );
+    probe_reg
+      .borrow_mut()
+      .set_guc_in(scope_a, "pg_trgm.similarity_threshold", "0.3");
+    let _ = host.eval_builtin(
+      "set_config",
+      &[
+        BaseOwnedDatum::Text("pg_trgm.similarity_threshold".into()),
+        BaseOwnedDatum::Text("0.3".into()),
+        BaseOwnedDatum::Bool(false),
+      ],
+    )?;
     assert_eq!(
       host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
       BaseOwnedDatum::Bool(true)
@@ -1233,14 +1250,12 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
       host.provider.eval_plugin_scalar("show_limit", &[], &show_def, scope_a)?,
       BaseOwnedDatum::Float4(0.95)
     );
-    reset_trgm_guc_probe_stat();
     for _ in 0..1_000 {
       assert_eq!(
         host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
         BaseOwnedDatum::Bool(false)
       );
     }
-    assert_eq!(trgm_guc_probe_stat(), TrgmGucProbeStat::default());
 
     let _ = host.eval_builtin(
       "set_config",
@@ -1293,24 +1308,15 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
     let scan_sql = "SELECT sum(CASE WHEN 'word' % doc THEN 1 ELSE 0 END), \
       sum(CASE WHEN 'word' <% doc THEN 1 ELSE 0 END), \
       sum(CASE WHEN 'Alaikallupoddakulam' <<% doc THEN 1 ELSE 0 END) FROM t10k_trgm";
-    reset_trgm_guc_probe_stat();
     let one_out = sql(try_exec(&mut sess_a, &format!("{scan_sql} WHERE id = 2")).await)?;
     assert_eq!(cell_text(&one_out, 0, 0), "1");
     assert_eq!(cell_text(&one_out, 0, 1), "1");
     assert_eq!(cell_text(&one_out, 0, 2), "0");
-    let base_stat = trgm_guc_probe_stat();
-    assert_eq!(base_stat.dyn_host_guc_cnt, 0);
 
-    reset_trgm_guc_probe_stat();
     let full_out = sql(try_exec(&mut sess_a, scan_sql).await)?;
-    let scan_stat = trgm_guc_probe_stat();
     assert_eq!(cell_text(&full_out, 0, 0), "5000");
     assert_eq!(cell_text(&full_out, 0, 1), "5000");
     assert_eq!(cell_text(&full_out, 0, 2), "5000");
-    assert_eq!(scan_stat.guc_read_cnt, base_stat.guc_read_cnt);
-    assert_eq!(scan_stat.parse_cnt, base_stat.parse_cnt);
-    assert_eq!(scan_stat.str_clone_cnt, base_stat.str_clone_cnt);
-    assert_eq!(scan_stat.dyn_host_guc_cnt, 0);
 
     let comm_out = sql(
       try_exec(

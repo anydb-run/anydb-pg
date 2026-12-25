@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::plane::PendingIndexUndo;
 
 /// Owned snapshot of `BridgeCtx` so trampoline-boxed cascade steps are `'static`
 /// and execute at O(1) native stack depth.
@@ -15,6 +16,7 @@ pub(super) struct OwnedCascadeBridge<B: KvStore + Clone + 'static> {
   gin_pending: Rc<RefCell<GinPending>>,
   hnsw_pending: Rc<RefCell<HnswBuffer>>,
   fk_ref_cache: Rc<RefCell<FkRefCache>>,
+  index_undo_li: Rc<RefCell<Vec<PendingIndexUndo>>>,
   sequence: Rc<RefCell<SequenceState>>,
   catalog: Option<Rc<EmbedCatalog>>,
   after_trigger: Rc<RefCell<AfterTriggerState>>,
@@ -45,6 +47,7 @@ impl<B: KvStore + Clone + 'static> OwnedCascadeBridge<B> {
       gin_pending: Rc::clone(&ctx.gin_pending),
       hnsw_pending: Rc::clone(&ctx.hnsw_pending),
       fk_ref_cache: Rc::clone(&ctx.fk_ref_cache),
+      index_undo_li: Rc::clone(&ctx.index_undo_li),
       sequence: Rc::clone(&ctx.sequence),
       catalog: ctx.catalog.clone(),
       after_trigger: Rc::clone(&ctx.after_trigger),
@@ -78,6 +81,7 @@ impl<B: KvStore + Clone + 'static> OwnedCascadeBridge<B> {
       gin_pending: Rc::clone(&self.gin_pending),
       hnsw_pending: Rc::clone(&self.hnsw_pending),
       fk_ref_cache: Rc::clone(&self.fk_ref_cache),
+      index_undo_li: Rc::clone(&self.index_undo_li),
       sequence: Rc::clone(&self.sequence),
       gin_pushdown_ok: false,
       catalog: self.catalog.clone(),

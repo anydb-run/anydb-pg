@@ -1,8 +1,6 @@
 //! Per-provider `(scope, name, arity)` cache of static/tagged/dynamic scalar plugin targets
 //! and scope/epoch-invalidated `pg_trgm` threshold values.
 
-#[cfg(feature = "pg_trgm")]
-use core::cell::Cell;
 use core::{
   cell::RefCell,
   hash::{Hash, Hasher},
@@ -367,17 +365,6 @@ pub(super) fn resolve_trgm_thresh_cached(
 }
 
 #[cfg(feature = "pg_trgm")]
-#[inline]
-fn parse_trgm_threshold(
-  key: &str,
-  raw: Option<&str>,
-  default: f32,
-) -> anydb_spi_plugin::PluginResult<f32> {
-  TRGM_PARSE_CNT.with(|c| c.set(c.get() + 1));
-  PgTrgmPlugin::parse_threshold(key, raw, default)
-}
-
-#[cfg(feature = "pg_trgm")]
 fn load_trgm_thresh(
   guc_update_li: Option<&super::GucUpdateLi>,
   plugin_reg: Option<&Rc<RefCell<PluginRegistry>>>,
@@ -386,93 +373,19 @@ fn load_trgm_thresh(
   read_setting: impl FnOnce(&str) -> Option<String>,
 ) -> anydb_spi_plugin::PluginResult<f32> {
   let (key, default) = PgTrgmPlugin::thresh_guc(slot);
-  note_trgm_guc_read();
   if let Some(staged) = guc_update_li {
     for write in staged.borrow().iter().rev() {
       if write.key.eq_ignore_ascii_case(key) {
-        return parse_trgm_threshold(key, write.value.as_deref(), default);
+        return PgTrgmPlugin::parse_threshold(key, write.value.as_deref(), default);
       }
     }
   }
   if let Some(val) = read_setting(key) {
-    note_trgm_str_clone();
-    return parse_trgm_threshold(key, Some(val.as_str()), default);
+    return PgTrgmPlugin::parse_threshold(key, Some(val.as_str()), default);
   }
   if let Some(reg) = plugin_reg {
     let reg = reg.borrow();
-    return parse_trgm_threshold(key, reg.get_guc_in(scope, key), default);
+    return PgTrgmPlugin::parse_threshold(key, reg.get_guc_in(scope, key), default);
   }
   Ok(default)
-}
-
-#[cfg(feature = "pg_trgm")]
-thread_local! {
-  static TRGM_GUC_READ_CNT: Cell<u64> = const { Cell::new(0) };
-  static TRGM_PARSE_CNT: Cell<u64> = const { Cell::new(0) };
-  static TRGM_STR_CLONE_CNT: Cell<u64> = const { Cell::new(0) };
-  static TRGM_DYN_HOST_GUC_CNT: Cell<u64> = const { Cell::new(0) };
-}
-
-#[cfg(feature = "pg_trgm")]
-#[inline]
-pub(super) fn note_trgm_guc_read() {
-  TRGM_GUC_READ_CNT.with(|c| c.set(c.get() + 1));
-}
-
-#[cfg(not(feature = "pg_trgm"))]
-#[inline]
-pub(super) fn note_trgm_guc_read() {}
-
-#[cfg(feature = "pg_trgm")]
-#[inline]
-pub(super) fn note_trgm_str_clone() {
-  TRGM_STR_CLONE_CNT.with(|c| c.set(c.get() + 1));
-}
-
-#[cfg(not(feature = "pg_trgm"))]
-#[inline]
-pub(super) fn note_trgm_str_clone() {}
-
-#[cfg(feature = "pg_trgm")]
-#[inline]
-pub(super) fn note_trgm_dyn_guc() {
-  TRGM_DYN_HOST_GUC_CNT.with(|c| c.set(c.get() + 1));
-}
-
-#[cfg(not(feature = "pg_trgm"))]
-#[inline]
-pub(super) fn note_trgm_dyn_guc() {}
-
-/// Quantitative `pg_trgm` GUC resolution counters exposed for IF80/IF188 tests.
-#[cfg(feature = "pg_trgm")]
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TrgmGucProbeStat {
-  pub guc_read_cnt: u64,
-  pub parse_cnt: u64,
-  pub str_clone_cnt: u64,
-  pub dyn_host_guc_cnt: u64,
-}
-
-/// Returns current `pg_trgm` GUC read, parse, string-clone, and dynamic-host GUC call counts.
-#[cfg(feature = "pg_trgm")]
-#[doc(hidden)]
-#[must_use]
-pub fn trgm_guc_probe_stat() -> TrgmGucProbeStat {
-  TrgmGucProbeStat {
-    guc_read_cnt: TRGM_GUC_READ_CNT.with(Cell::get),
-    parse_cnt: TRGM_PARSE_CNT.with(Cell::get),
-    str_clone_cnt: TRGM_STR_CLONE_CNT.with(Cell::get),
-    dyn_host_guc_cnt: TRGM_DYN_HOST_GUC_CNT.with(Cell::get),
-  }
-}
-
-/// Resets `pg_trgm` GUC probe counters to zero.
-#[cfg(feature = "pg_trgm")]
-#[doc(hidden)]
-pub fn reset_trgm_guc_probe_stat() {
-  TRGM_GUC_READ_CNT.with(|c| c.set(0));
-  TRGM_PARSE_CNT.with(|c| c.set(0));
-  TRGM_STR_CLONE_CNT.with(|c| c.set(0));
-  TRGM_DYN_HOST_GUC_CNT.with(|c| c.set(0));
 }

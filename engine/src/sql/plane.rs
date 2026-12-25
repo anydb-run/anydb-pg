@@ -17,17 +17,29 @@ use hio_sync::{Mutex, Notify};
 use ihash::HashMap;
 
 use super::{
-  AfterTriggerState, CopyInPayload, CopyInState, CopyOutPayload, LocalGucUndo, MultiOut,
-  PendingRoutine, Portal, Prepared, SqlCursor, copy_stream,
+  AfterTriggerState, CopyInPayload, CopyInState, CopyOutPayload, EmbedTable, LocalGucUndo,
+  MultiOut, PendingRoutine, Portal, Prepared, SqlCursor, copy_stream,
 };
 use crate::{
   RuntimeMetric,
   cluster::SessionCancel,
-  engine::EmbedCatalog,
+  engine::{EmbedCatalog, OrgId},
   plugin_txn::PluginTxnState,
   sql::dml_host::{FkRefCache, HnswBuffer},
   tier2::GinPending,
 };
+
+/// In-memory catalog and Tier-2 state snapshot captured before an in-transaction `CREATE INDEX`.
+#[derive(Clone)]
+pub(crate) struct PendingIndexUndo {
+  pub(crate) org_id: OrgId,
+  pub(crate) db_id: anydb_base::DatabaseId,
+  pub(crate) prev_tables: Vec<EmbedTable>,
+  pub(crate) gin_drop: Option<(u64, String)>,
+}
+
+/// Shared per-transaction log of in-transaction index-DDL undo entries.
+pub(crate) type IndexUndoLog = Rc<RefCell<Vec<PendingIndexUndo>>>;
 
 /// Effective and login identity of one session.
 pub(super) struct IdentityPlane {
@@ -87,6 +99,10 @@ pub(super) struct TxnPlane<B: KvStore> {
   pub(super) pending_routine_li: Vec<PendingRoutine>,
   /// Pending-routine length at each open savepoint, keyed by savepoint name.
   pub(super) routine_savepoint_li: Vec<(String, usize)>,
+  /// In-memory catalog/Tier-2 updates from in-transaction `CREATE INDEX` statements.
+  pub(super) index_undo_li: Rc<RefCell<Vec<PendingIndexUndo>>>,
+  /// Index-undo length at each open savepoint, keyed by savepoint name.
+  pub(super) index_savepoint_li: Vec<(String, usize)>,
   /// Session/transaction AFTER trigger and deferred constraint queue state.
   pub(super) after_trigger: Rc<RefCell<AfterTriggerState>>,
 }

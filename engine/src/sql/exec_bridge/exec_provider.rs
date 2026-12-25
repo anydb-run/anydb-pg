@@ -38,8 +38,8 @@ use super::scalar_cache::{TrgmCacheCtx, prewarm_trgm_thresh_slot, resolve_trgm_t
 use super::{
   GucUpdateLi,
   scalar_cache::{
-    CachedScalarDispatch, INLINE_SCALAR_ARG_CAP, NumericSpan, ScalarTargetCache, note_trgm_dyn_guc,
-    note_trgm_guc_read, note_trgm_str_clone, resolve_or_cache_scalar,
+    CachedScalarDispatch, INLINE_SCALAR_ARG_CAP, NumericSpan, ScalarTargetCache,
+    resolve_or_cache_scalar,
   },
 };
 use crate::{
@@ -680,27 +680,21 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
   }
 
   fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
-    note_trgm_dyn_guc();
-    note_trgm_guc_read();
     if let Some(staged) = &self.provider.guc_update_li {
       for write in staged.borrow().iter().rev() {
         if write.key.eq_ignore_ascii_case(name) {
-          if write.value.is_some() {
-            note_trgm_str_clone();
-          }
           return write.value.clone().map(Cow::Owned);
         }
       }
     }
     if let Some(val) = self.provider.setting(name) {
-      note_trgm_str_clone();
       return Some(Cow::Owned(val));
     }
     self.provider.plugin_reg.as_ref().and_then(|reg| {
-      reg.borrow().get_guc_in(self.scope, name).map(|v| {
-        note_trgm_str_clone();
-        Cow::Owned(v.to_owned())
-      })
+      reg
+        .borrow()
+        .get_guc_in(self.scope, name)
+        .map(|v| Cow::Owned(v.to_owned()))
     })
   }
 

@@ -297,3 +297,90 @@ pub(super) fn build_point_get_exec<B: KvStore + Clone + 'static>(
   }
   Box::new(PhysExec::Scan(Box::new(ScanExec::Point(point))))
 }
+
+/// Inputs used to assemble one base [`TableScanExec`] with bounds, locks, and residual filter.
+pub(super) struct BaseTableScanReq<'a, B: KvStore + Clone + 'static> {
+  pub(super) plan: &'a PlanRef<'a>,
+  pub(super) plan_owner: &'a Rc<PlanIr>,
+  pub(super) scan_filter: Option<ExprId>,
+  pub(super) sys_col_li: Vec<SystemColumn>,
+  pub(super) store: TableStore,
+  pub(super) txn: Rc<Mutex<SqlTxn<B>>>,
+  pub(super) projection: Vec<ColId>,
+  pub(super) out_ty: Vec<SqlType>,
+  pub(super) range_hint: RangeLimitHint,
+  pub(super) apply_limit: bool,
+  pub(super) used_slot_li: Option<Vec<usize>>,
+  pub(super) scan_lock: Option<(StoreLockStrength, LockWait)>,
+  pub(super) param_owned: &'a [OwnedDatum],
+  pub(super) effect: &'a Rc<RefCell<EvalEffect>>,
+}
+
+/// Builds a [`TableScanExec`] preserving bounds, locks, decode projection, and `EvalEffect`.
+pub(super) fn build_base_table_scan_exec<B: KvStore + Clone + 'static>(
+  req: BaseTableScanReq<'_, B>,
+) -> TableScanExec<B> {
+  let BaseTableScanReq {
+    plan,
+    plan_owner,
+    scan_filter,
+    sys_col_li,
+    store,
+    txn,
+    projection,
+    out_ty,
+    range_hint,
+    apply_limit,
+    used_slot_li,
+    scan_lock,
+    param_owned,
+    effect,
+  } = req;
+  let proj_len = projection.len();
+  let out_len = out_ty.len();
+  let mut table_scan = TableScanExec::new(store, txn, projection, out_ty).with_sys_col_li(sys_col_li);
+  if let Some((strength, policy)) = scan_lock {
+    table_scan = table_scan.with_lock(strength, policy);
+  }
+  if let Some(used) = used_slot_li
+    && used.len() < out_len
+  {
+    table_scan = table_scan.with_decode_slot_li(used);
+  }
+  if !range_hint.range_li.is_empty() {
+    table_scan = table_scan.with_range_li(range_hint.range_li);
+  } else {
+    if let Some(start) = range_hint.start {
+      table_scan = table_scan.with_start(start);
+    }
+    if let Some(stop) = range_hint.stop {
+      table_scan = table_scan.with_stop(stop);
+    }
+  }
+  if range_hint.reverse {
+    table_scan = table_scan.with_reverse(true);
+  }
+  if apply_limit && let Some(limit) = range_hint.limit {
+    table_scan = table_scan.with_limit(limit);
+  }
+  if let Some(filter_expr) = scan_filter {
+    let pred = Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
+      plan: Rc::clone(plan_owner),
+      expr: filter_expr,
+      slot: Rc::new(SlotValue {
+        param_li: param_owned.to_vec(),
+        effect: Some(Rc::clone(effect)),
+        ..SlotValue::default()
+      }),
+    })));
+    table_scan = table_scan.with_residual(pred);
+    let mut filter_slot_li = Vec::new();
+    collect_expr_col(plan, filter_expr, proj_len, &mut filter_slot_li);
+    filter_slot_li.sort_unstable();
+    filter_slot_li.dedup();
+    if !filter_slot_li.is_empty() {
+      table_scan = table_scan.with_filter_slot_li(filter_slot_li);
+    }
+  }
+  table_scan
+}

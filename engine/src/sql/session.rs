@@ -131,6 +131,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         plugin_savepoint_li: Vec::new(),
         pending_routine_li: Vec::new(),
         routine_savepoint_li: Vec::new(),
+        index_undo_li: Rc::new(RefCell::new(Vec::new())),
+        index_savepoint_li: Vec::new(),
         after_trigger: Rc::new(RefCell::new(AfterTriggerState::new(after_work_mem))),
       },
       env: EnvPlane {

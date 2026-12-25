@@ -168,7 +168,7 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
           Some(String::from("CREATE TABLE"))
         }
         CreateObject::Index(def) => {
-          pinned(|| exec_create_index(&ctx, catalog, txn, def, explicit_txn)).await?;
+          pinned(|| exec_create_index(&ctx, catalog, txn, bridge, def, explicit_txn)).await?;
           Some(String::from("CREATE INDEX"))
         }
         CreateObject::View(def) => {
@@ -598,10 +598,24 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
       && let Some(txn_rc) = fence_txn.as_ref()
     {
       // Collect first so no `RefCell` borrow is held across the lock await.
+      // Tables whose `table_version` was bumped only inside this open `SqlTxn`
+      // still have their pre-DDL version in committed storage until `COMMIT`,
+      // so their schema fence must stay on the committed version.
+      let in_txn_li: Vec<TableId> = bridge
+        .map(|bridged| {
+          bridged
+            .index_undo_li
+            .borrow()
+            .iter()
+            .flat_map(|undo| undo.prev_tables.iter().map(|prev| prev.meta.table_id))
+            .collect()
+        })
+        .unwrap_or_default();
       let fence_reset_li: Vec<(TableId, Option<TableMeta>)> = {
         let dir = engine.catalog.dir.borrow();
         version_snapshot_li
           .into_iter()
+          .filter(|(table_id, _)| !in_txn_li.contains(table_id))
           .filter_map(|(table_id, planned_version)| {
             match dir.table_by_id(
               OrgId::new(auth.tenant_id.get()),

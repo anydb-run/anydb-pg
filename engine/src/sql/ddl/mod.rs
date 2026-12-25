@@ -27,6 +27,7 @@ mod index;
 mod index_build;
 mod index_exec;
 mod index_expr;
+mod index_txn;
 mod maintenance;
 mod matview_host;
 mod parse_table;

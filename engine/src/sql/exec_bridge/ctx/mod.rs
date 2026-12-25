@@ -20,7 +20,10 @@ use super::{
 use crate::{
   engine::{EmbedCatalog, SequenceEvalGuard},
   pl_host::{EmbedRoutineHost, HostReq, RoutineTrampoline, SpiCache},
-  sql::dml_host::{FkRefCache, HnswBuffer, MIN_WORK_MEM, run_dml_cte},
+  sql::{
+    dml_host::{FkRefCache, HnswBuffer, MIN_WORK_MEM, run_dml_cte},
+    plane::PendingIndexUndo,
+  },
   static_rel::StaticScanMap,
 };
 
@@ -68,6 +71,8 @@ pub(crate) struct BridgeCtx<'a, B: KvStore + Clone + 'static> {
   pub hnsw_pending: Rc<RefCell<HnswBuffer>>,
   /// Transaction-scoped FK parent key cache.
   pub fk_ref_cache: Rc<RefCell<FkRefCache>>,
+  /// Transaction-scoped undo snapshots for in-transaction index creation.
+  pub index_undo_li: Rc<RefCell<Vec<PendingIndexUndo>>>,
   /// Per-session sequence state for `nextval`, `setval`, and `currval`.
   pub sequence: Rc<RefCell<SequenceState>>,
   /// Whether the GIN index is consistent with this statement's snapshot.

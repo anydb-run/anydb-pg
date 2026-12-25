@@ -89,6 +89,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       gin_pending: Rc::clone(&self.gin_pending),
       hnsw_pending: Rc::clone(&self.hnsw_pending),
       fk_ref_cache: Rc::clone(&self.fk_ref_cache),
+      index_undo_li: Rc::clone(&self.index_undo_li),
       explicit_txn: self.explicit_txn,
       sequence: Rc::clone(&self.sequence),
       guc: Rc::clone(&self.guc),

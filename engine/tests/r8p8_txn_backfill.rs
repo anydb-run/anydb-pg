@@ -235,3 +235,66 @@ fn r8p8_explicit_txn_gin_backfill_uses_projection() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn r8p8_explicit_txn_backfill_rollback_savepoint_and_concurrently() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+    exec(
+      &mut session,
+      "CREATE TABLE r8p8_rb (id bigint PRIMARY KEY, k bigint)",
+    )
+    .await?;
+    exec(&mut session, "INSERT INTO r8p8_rb VALUES (1, 10)").await?;
+
+    // A successful backfill inside `BEGIN` is visible inside the txn and
+    // cleanly reverted on `ROLLBACK`.
+    exec(&mut session, "BEGIN").await?;
+    exec(&mut session, "CREATE INDEX r8p8_rb_idx ON r8p8_rb(k)").await?;
+    exec(&mut session, "INSERT INTO r8p8_rb VALUES (2, 20)").await?;
+    assert!(index_exists(&mut session, "r8p8_rb_idx").await?);
+    assert_eq!(
+      scalar(&mut session, "SELECT id FROM r8p8_rb WHERE k = 20").await?,
+      "2"
+    );
+    exec(&mut session, "ROLLBACK").await?;
+    assert!(!index_exists(&mut session, "r8p8_rb_idx").await?);
+    assert_eq!(
+      scalar(&mut session, "SELECT count(*) FROM r8p8_rb").await?,
+      "1"
+    );
+
+    // Savepoint rollback undoes an in-transaction `CREATE INDEX` while keeping
+    // the enclosing transaction open.
+    exec(&mut session, "BEGIN").await?;
+    exec(&mut session, "SAVEPOINT sp_idx").await?;
+    exec(&mut session, "CREATE INDEX r8p8_rb_sp ON r8p8_rb(k)").await?;
+    assert!(index_exists(&mut session, "r8p8_rb_sp").await?);
+    exec(&mut session, "ROLLBACK TO SAVEPOINT sp_idx").await?;
+    assert!(!index_exists(&mut session, "r8p8_rb_sp").await?);
+    exec(&mut session, "CREATE UNIQUE INDEX r8p8_rb_idx ON r8p8_rb(k)").await?;
+    exec(&mut session, "COMMIT").await?;
+    assert!(index_exists(&mut session, "r8p8_rb_idx").await?);
+    assert!(!index_exists(&mut session, "r8p8_rb_sp").await?);
+    assert_eq!(
+      scalar(&mut session, "SELECT id FROM r8p8_rb WHERE k = 10").await?,
+      "1"
+    );
+
+    // `CREATE INDEX CONCURRENTLY` remains forbidden inside an explicit block.
+    exec(&mut session, "BEGIN").await?;
+    assert_eq!(
+      err_state(
+        &mut session,
+        "CREATE INDEX CONCURRENTLY r8p8_rb_conc ON r8p8_rb(k)",
+      )
+      .await?,
+      "25001"
+    );
+    exec(&mut session, "ROLLBACK").await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

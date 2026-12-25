@@ -53,6 +53,8 @@ fn exists_partial_agg_wires_dedupe_and_minmax_and_falls_back() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
+    let org_id = anydb_base::OrgId::new(org.tenant_id);
+    let db_id = database.db_id;
     let mut session: EmbedSqlSession<ScopedMemKvStore> =
       EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, role).identity);
 
@@ -102,6 +104,72 @@ fn exists_partial_agg_wires_dedupe_and_minmax_and_falls_back() -> TestResult {
       !exp3.contains("PartialAgg"),
       "non-pushable regex filter must skip PartialAgg:\n{exp3}"
     );
+
+    // 4. Static system table scan (`<= STATIC_MAX`) skips PartialAgg in both EXPLAIN (SCAN) and execution.
+    let q_sys = "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class pc WHERE pc.oid::bigint = p.id) ORDER BY id";
+    let sys_got = run_ids(&mut session, q_sys).await?;
+    assert!(sys_got.is_empty());
+    let exp_sys = run_explain(&mut session, &format!("EXPLAIN (SCAN) {q_sys}")).await?;
+    assert!(
+      !exp_sys.contains("PartialAgg"),
+      "static system table scan must skip PartialAgg in EXPLAIN (SCAN):\n{exp_sys}"
+    );
+
+    // 5. `LocalExec::KvScan` (non-finite numeric default) skips PartialAgg in both EXPLAIN (SCAN) and execution.
+    run_ids(
+      &mut session,
+      "CREATE TABLE c_kv (id BIGINT PRIMARY KEY, pid BIGINT, v NUMERIC(10, 2))",
+    )
+    .await?;
+    run_ids(
+      &mut session,
+      "INSERT INTO c_kv VALUES (1, 1, 1.50), (2, 3, 2.50)",
+    )
+    .await?;
+    {
+      let mut dir = engine.probe().dir.borrow_mut();
+      let entry = dir
+        .table_mut(org_id, db_id, "c_kv")
+        .ok_or("missing table c_kv")?;
+      let col = entry
+        .meta
+        .column_li
+        .iter_mut()
+        .find(|col| col.name.as_str() == "v")
+        .ok_or("missing column v")?;
+      col.has_non_finite_numeric = true;
+    }
+    let q_kv = "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM c_kv WHERE c_kv.pid = p.id AND c_kv.v IS NOT NULL) ORDER BY id";
+    let kv_got = run_ids(&mut session, q_kv).await?;
+    assert_eq!(kv_got, vec!["1", "3"]);
+    let exp_kv = run_explain(&mut session, &format!("EXPLAIN (SCAN) {q_kv}")).await?;
+    assert!(
+      !exp_kv.contains("PartialAgg"),
+      "LocalExec::KvScan scan must skip PartialAgg in EXPLAIN (SCAN):\n{exp_kv}"
+    );
+
+    // 6. Trigger transition table scan executes EXISTS without PartialAgg error (EXPLAIN inside routine is unsupported).
+    run_ids(&mut session, "CREATE TABLE t_src (pid BIGINT)").await?;
+    run_ids(&mut session, "CREATE TABLE t_log (matched BIGINT)").await?;
+    run_ids(
+      &mut session,
+      "CREATE FUNCTION trg_nt_fn() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+       DECLARE cnt BIGINT; \
+       BEGIN \
+         SELECT count(*) INTO cnt FROM p WHERE EXISTS (SELECT 1 FROM nt WHERE nt.pid = p.id); \
+         INSERT INTO t_log VALUES (cnt); \
+         RETURN NULL; \
+       END; $$",
+    )
+    .await?;
+    run_ids(
+      &mut session,
+      "CREATE TRIGGER trg_nt AFTER INSERT ON t_src REFERENCING NEW TABLE AS nt FOR EACH STATEMENT EXECUTE FUNCTION trg_nt_fn()",
+    )
+    .await?;
+    run_ids(&mut session, "INSERT INTO t_src VALUES (2), (4), (4)").await?;
+    let trg_cnt = run_ids(&mut session, "SELECT matched FROM t_log").await?;
+    assert_eq!(trg_cnt, vec!["2"]);
 
     Ok(())
   }))

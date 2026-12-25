@@ -1,4 +1,5 @@
 use anydb_base::DatabaseId;
+use anydb_catalog::TableKey;
 
 use super::*;
 use crate::engine::OrgId;
@@ -96,6 +97,24 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       let _ = txn.rollback().await;
       self.gin_discard();
       return Err(err);
+    }
+    // Any table modified by an in-transaction `CREATE INDEX` wrote its bumped
+    // descriptor into this `SqlTxn`; validate the fence against the earliest
+    // committed `TableMeta` captured before the transaction touched it.
+    {
+      let undo_li = self.txn.index_undo_li.borrow();
+      if !undo_li.is_empty() {
+        let mut seen_ids = Vec::new();
+        for item in undo_li.iter() {
+          for prev in &item.prev_tables {
+            if !seen_ids.contains(&prev.meta.table_id) {
+              seen_ids.push(prev.meta.table_id);
+              txn.clear_schema_fence(prev.meta.table_id);
+              txn.set_schema_fence(SchemaFence::from_meta(&prev.meta));
+            }
+          }
+        }
+      }
     }
     let commit_res = txn.commit().await;
     drop(txn);
@@ -275,5 +294,62 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.txn.gin_pending.borrow_mut().clear();
     self.txn.hnsw_pending.borrow_mut().clear();
     self.txn.fk_ref_cache.borrow_mut().clear();
+  }
+
+  /// Discards in-transaction index-DDL undo entries after commit succeeds.
+  pub(in crate::sql) fn clear_index_undo(&mut self) {
+    self.txn.index_undo_li.borrow_mut().clear();
+    self.txn.index_savepoint_li.clear();
+  }
+
+  /// Reverts all in-transaction index-DDL catalog and Tier-2 updates back to `mark`.
+  pub(in crate::sql) fn rollback_index_undo_to(&mut self, mark: usize) {
+    let mut undo_li = self.txn.index_undo_li.borrow_mut();
+    if undo_li.len() <= mark {
+      return;
+    }
+    let mut reverted = false;
+    while undo_li.len() > mark {
+      let Some(item) = undo_li.pop() else {
+        break;
+      };
+      reverted = true;
+      if let Some((table_id, index_name)) = item.gin_drop {
+        let _ = self
+          .engine
+          .tier2
+          .drop_gin_by_name(&index_name, |tid| tid == table_id);
+      }
+      for prev in item.prev_tables {
+        let key = TableKey::new(
+          item.org_id,
+          item.db_id,
+          prev.meta.schema_id,
+          prev.meta.table_id,
+        );
+        self.engine.catalog.kv.cache().remove(key);
+        self.engine.evict_table_store(&prev.meta);
+        self.engine.catalog.dir.borrow_mut().insert_table(
+          item.org_id,
+          item.db_id,
+          prev.meta.name.to_string(),
+          prev,
+        );
+      }
+      self
+        .engine
+        .bump_catalog_epoch(item.org_id, item.db_id, None);
+    }
+    drop(undo_li);
+    if reverted {
+      self.plan.cached_catalog = None;
+      self.engine.clear_plan_cache();
+    }
+  }
+
+  /// Reverts every in-transaction index-DDL catalog and Tier-2 update.
+  pub(in crate::sql) fn rollback_index_undo(&mut self) {
+    self.rollback_index_undo_to(0);
+    self.txn.index_savepoint_li.clear();
   }
 }
