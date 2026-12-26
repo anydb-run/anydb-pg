@@ -200,10 +200,6 @@ version = "0.1.0"
 path = "../../spi/plugin"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_spi_sql]
-path = "../../spi/sql"
-version = "0.1.0"
-
 [workspace.dependencies.anydb_spi_rel]
 path = "../../spi/rel"
 version = "0.1.0"

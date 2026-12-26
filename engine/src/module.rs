@@ -18,9 +18,13 @@ impl ServerModule for PgModule {
   const NAME: &'static str = "pg";
   const CONF_KEY: &'static str = "pg";
   const DEFAULT_PORT: u16 = 5432;
+}
 
+impl PgModule {
+  /// Native PostgreSQL dialect static tables registered by this module.
   #[inline]
-  fn static_schema_li(&self) -> &'static [TableSchema] {
+  #[must_use]
+  pub const fn static_schema_li(&self) -> &'static [TableSchema] {
     PG_STATIC_SCHEMA_LI
   }
 }

@@ -13,7 +13,7 @@ use anydb_pg_proto::{PgResult, pg_error};
 use anydb_rel_sys::{
   CRON_JOB_IDX_NAME, CRON_RUN_FAILED, CRON_RUN_RUNNING, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED,
   CronDbCmdPayload, CronJobRow, CronJobRowKey, CronRunRow, CronRunRowKey, CronWireAction,
-  CronWorkerFnPayload, schema_to_table_meta,
+  CronWorkerFnPayload,
 };
 use anydb_spi_cron::{
   CronAction, CronErr, CronJobMeta, CronResult, parse_action, validate_cron_job_spec,
@@ -76,8 +76,11 @@ fn check_cron_budget(budget: TimeoutBudget) -> PgResult<()> {
 
 /// Validates a `CronJobRow` before a `ControlledDirect` DML mutation inside `RelTxn`.
 pub(crate) fn validate_cron_job_row(row: &CronJobRow) -> CronResult<CronJobMeta> {
-  let (job_id, tenant_id) =
-    validate_cron_job_spec(row.job_id, row.tenant_id, &row.name, &row.expr)?;
+  let job_id =
+    JobId::new(row.job_id).ok_or_else(|| CronErr::Store("cron job_id must be non-zero".into()))?;
+  let tenant_id = TenantId::new(row.tenant_id)
+    .ok_or_else(|| CronErr::Store("cron tenant_id must be non-zero".into()))?;
+  validate_cron_job_spec(job_id, tenant_id, &row.name, &row.expr)?;
   let wire =
     CronWireAction::decode(&row.action).map_err(|err| CronErr::Store(err.to_string().into()))?;
   Ok(CronJobMeta {
@@ -201,7 +204,7 @@ pub async fn record_cron_run<B: KvStore + Clone + 'static>(
   thread_local! {
     static CRON_RUN_TEMPLATE: KvRelCatalogTemplate = KvRelCatalogTemplate::from_static_tables(&[(
       &CRON_RUN_SCHEMA,
-      schema_to_table_meta(&CRON_RUN_SCHEMA),
+      CRON_RUN_SCHEMA.to_table_meta(),
     )]);
   }
   let rel = CRON_RUN_TEMPLATE.with(|tpl| tpl.instantiate(backend));
@@ -508,8 +511,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         ));
       };
       let final_name = name.map_or_else(|| format!("job_{job_id_raw}"), str::to_owned);
-      if let Err(err) = validate_cron_job_spec(job_id.get(), tenant_id.get(), &final_name, expr_str)
-      {
+      if let Err(err) = validate_cron_job_spec(job_id, tenant_id, &final_name, expr_str) {
         let _ = txn.rollback().await;
         return Err(pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()));
       }

@@ -123,7 +123,7 @@ async fn load_raw_col_presence(
   cluster: &MockKvCluster,
   table_name: &str,
   col_name: &str,
-) -> Result<(Vec<bool>, Vec<u32>), Box<dyn error::Error>> {
+) -> Result<(Vec<bool>, Vec<u64>), Box<dyn error::Error>> {
   let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(cluster, &cfg)?;
   let ks_id = keyspace.id();

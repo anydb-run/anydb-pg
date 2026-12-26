@@ -3,7 +3,7 @@ use std::error;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::AuthLookup;
 use anydb_spi_kv::KvStore;
-use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error as TenantErr};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, TenantErr};
 use anydb_spi_type::EngineId;
 use hio_sync::AbortSource;
 

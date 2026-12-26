@@ -23,7 +23,9 @@ use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_spi_plugin::{PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest};
+use anydb_spi_plugin::{
+  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginSetBuf,
+};
 use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
 use anydb_spi_type::{
   EngineId, OwnedDatum as AnydbSpiTypeOwnedDatum, SqlType as AnydbSpiTypeSqlType,
@@ -167,9 +169,9 @@ async fn build_suite(plugin: bool) -> Result<Suite, Box<dyn error::Error>> {
 #[derive(Clone, Default)]
 struct SpiProbePlugin;
 
-fn spi_read_fn(
+fn spi_read_fn<H: PluginHost + ?Sized>(
   _args: &[anydb_spi_type::Datum<'_>],
-  ctx: &mut dyn PluginHost,
+  ctx: &mut H,
 ) -> anydb_spi_plugin::PluginResult<anydb_spi_type::OwnedDatum> {
   let out = ctx.exec_sql("SELECT count(*) FROM r4_spi_t", true, 0)?;
   Ok(
@@ -181,33 +183,33 @@ fn spi_read_fn(
   )
 }
 
-fn spi_write_ro_fn(
+fn spi_write_ro_fn<H: PluginHost + ?Sized>(
   _args: &[anydb_spi_type::Datum<'_>],
-  ctx: &mut dyn PluginHost,
+  ctx: &mut H,
 ) -> anydb_spi_plugin::PluginResult<anydb_spi_type::OwnedDatum> {
   ctx.exec_sql("INSERT INTO r4_spi_t VALUES (99)", true, 0)?;
   Ok(AnydbSpiTypeOwnedDatum::Int8(0))
 }
 
-fn spi_write_rw_fn(
+fn spi_write_rw_fn<H: PluginHost + ?Sized>(
   _args: &[anydb_spi_type::Datum<'_>],
-  ctx: &mut dyn PluginHost,
+  ctx: &mut H,
 ) -> anydb_spi_plugin::PluginResult<anydb_spi_type::OwnedDatum> {
   ctx.exec_sql("INSERT INTO r4_spi_t VALUES (99)", false, 0)?;
   Ok(AnydbSpiTypeOwnedDatum::Int8(0))
 }
 
-fn spi_explain_insert_fn(
+fn spi_explain_insert_fn<H: PluginHost + ?Sized>(
   _args: &[anydb_spi_type::Datum<'_>],
-  ctx: &mut dyn PluginHost,
+  ctx: &mut H,
 ) -> anydb_spi_plugin::PluginResult<anydb_spi_type::OwnedDatum> {
   ctx.exec_sql("EXPLAIN ANALYZE INSERT INTO r4_spi_t VALUES (99)", true, 0)?;
   Ok(AnydbSpiTypeOwnedDatum::Int8(0))
 }
 
-fn spi_echo_fn(
+fn spi_echo_fn<H: PluginHost + ?Sized>(
   args: &[anydb_spi_type::Datum<'_>],
-  _ctx: &mut dyn PluginHost,
+  _ctx: &mut H,
 ) -> anydb_spi_plugin::PluginResult<anydb_spi_type::OwnedDatum> {
   Ok(args.first().map_or(
     AnydbSpiTypeOwnedDatum::Null,
@@ -240,11 +242,11 @@ impl PgPlugin for SpiProbePlugin {
     FUNCS
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[anydb_spi_type::Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> anydb_spi_plugin::PluginResult<AnydbSpiTypeOwnedDatum> {
     match name {
       "r4_spi_read" => spi_read_fn(arg_li, host),
@@ -256,13 +258,14 @@ impl PgPlugin for SpiProbePlugin {
     }
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[AnydbSpiTypeOwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<AnydbSpiTypeOwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[anydb_spi_type::Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> anydb_spi_plugin::PluginResult<()> {
+    Ok(())
   }
 }
 

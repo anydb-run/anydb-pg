@@ -24,7 +24,6 @@ anydb_cdc.workspace = true
 anydb_pg_err.workspace = true
 anydb_pg_net.workspace = true
 anydb_pg_proto.workspace = true
-anydb_spi_sql.workspace = true
 anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
 anydb_store.workspace = true
@@ -32,11 +31,10 @@ anydb_tuple.workspace = true
 thiserror.workspace = true
 smallvec.workspace = true
 hio_conn.workspace = true
-pg_bytea.workspace = true
+hio_exec.workspace = true
 pg_copy_wire.workspace = true
 wsieve.workspace = true
 
 [dev-dependencies]
 anydb_pg_server.workspace = true
 hio = { workspace = true, features = ["mock", "macro"] }
-hio_exec.workspace = true

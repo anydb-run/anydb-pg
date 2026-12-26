@@ -217,7 +217,7 @@ where
 
 fn base_to_net_err(err: BaseError) -> NetErr {
   match err {
-    BaseError::Io(io_err) => NetErr::Io(io_err.to_string().into()),
+    BaseError::Io(io_err) => NetErr::Io(io_err),
     other => NetErr::Protocol(other.to_string().into()),
   }
 }

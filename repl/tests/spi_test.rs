@@ -1,4 +1,4 @@
-//! `ReplSinkSpi` and `ReplSourceSpi` contract over the shared `engine/cdc` types.
+//! `ReplSinkSpi` and `PgReplSource` contract over the shared `engine/cdc` types.
 
 use core::{cell::RefCell, num::NonZeroU32, slice};
 use std::rc::Rc;
@@ -7,15 +7,12 @@ use anydb_base::{
   ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, Tso,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
+use anydb_cdc::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg};
 use anydb_pg_repl::{
   ChangeBatch, Error, InboundRelation, InboundRow, InboundSink, InboundState, LsnTsoCodec, Origin,
-  PgOwnedReplSource, PgReplBatch, PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend,
-  ReplConfig, ReplWrite, Result, SlotState, StreamSetup, StreamingMode, slot_key,
-};
-use anydb_spi_sql::{
-  CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
-  SqlErr,
+  PgOwnedReplSource, PgReplBatch, PgReplSink, PgReplSource, REPL_SOURCE_TAG, REPLICA_ORIGIN,
+  ReplBackend, ReplConfig, ReplWrite, Result, SlotState, StreamSetup, StreamingMode, slot_key,
 };
 use anydb_spi_type::{
   CommitTs, DatabaseId as SpiDatabaseId, EngineId, KeyspaceId, TableId as SpiTableId, TenantId,
@@ -448,7 +445,7 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
   .expect("encode commit");
   let record_li = [frame.as_slice(), commit.as_slice()];
   let batch = PgReplBatch {
-    source_tag: ReplicaTag::new(REPL_SOURCE_TAG).expect("valid tag"),
+    source_tag: REPLICA_ORIGIN,
     record_li: &record_li,
     checkpoint_lsn: 100,
   };
@@ -463,7 +460,7 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
   assert_eq!(sink.commit_cnt, 1);
 
   let local_batch = PgReplBatch {
-    source_tag: ReplicaTag::new(2).expect("valid tag"),
+    source_tag: CdcOrigin::from_txn_source(2),
     record_li: &record_li,
     checkpoint_lsn: 100,
   };
@@ -472,8 +469,8 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
     .block_on(source.apply_batch(&local_batch))
     .expect_err("non-replica source tag must fail");
   assert!(
-    matches!(&err, SqlErr::ReplFail(msg) if msg.contains("replica write")),
-    "expected ReplFail for local origin, got {err:?}"
+    matches!(&err, Error::Protocol(msg) if msg.contains("replica write")),
+    "expected Protocol error for non-replica origin, got {err:?}"
   );
 }
 
@@ -507,7 +504,7 @@ fn commit_frame(commit_lsn: u64, end_lsn: u64) -> Vec<u8> {
 /// Wraps encoded records in a replica-tagged batch.
 fn tagged_batch<'a>(record_li: &'a [&'a [u8]]) -> PgReplBatch<'a> {
   PgReplBatch {
-    source_tag: ReplicaTag::new(REPL_SOURCE_TAG).expect("valid tag"),
+    source_tag: REPLICA_ORIGIN,
     record_li,
     checkpoint_lsn: 0,
   }
@@ -524,8 +521,7 @@ fn owned_source_advances_the_checkpoint_on_commit() {
     .block_on(source.apply_batch(&tagged_batch(&record_li)))
     .expect("apply batch");
   assert_eq!(checkpoint, 101);
-  assert_eq!(source.checkpoint(), 101);
-  assert_eq!(source.checkpoint(), source.applied_lsn());
+  assert_eq!(source.applied_lsn(), 101);
 }
 
 #[test]
@@ -538,8 +534,7 @@ fn owned_source_keeps_the_checkpoint_on_an_open_transaction() {
     .block_on(source.apply_batch(&tagged_batch(&record_li)))
     .expect("apply batch");
   assert_eq!(checkpoint, 7);
-  assert_eq!(source.checkpoint(), 7);
-  assert_eq!(source.checkpoint(), source.applied_lsn());
+  assert_eq!(source.applied_lsn(), 7);
 }
 
 #[test]
@@ -564,13 +559,12 @@ fn owned_source_tracks_the_applied_lsn_after_a_partial_batch() {
     .block_on(source.apply_batch(&tagged_batch(&record_li)))
     .expect_err("injected commit failure must fail batch");
   assert!(
-    matches!(&err, SqlErr::ReplFail(msg) if msg.contains("injected commit failure")),
-    "expected ReplFail on injected commit failure, got {err:?}"
+    matches!(&err, Error::Protocol(msg) if msg.contains("injected commit failure")),
+    "expected Protocol error on injected commit failure, got {err:?}"
   );
   // The first transaction committed before the injected failure, so the
   // checkpoint must report its LSN instead of the pre-batch position.
-  assert_eq!(source.checkpoint(), 101);
-  assert_eq!(source.checkpoint(), source.applied_lsn());
+  assert_eq!(source.applied_lsn(), 101);
 }
 
 #[test]
@@ -602,8 +596,7 @@ fn owned_source_tracks_the_applied_lsn_after_a_mid_batch_abort() {
     "expected Protocol error on mid-batch abort, got {err:?}"
   );
   assert!(abort.is_aborted());
-  assert_eq!(source.checkpoint(), 101);
-  assert_eq!(source.checkpoint(), source.applied_lsn());
+  assert_eq!(source.applied_lsn(), 101);
 }
 
 fn frame_message_li(body_li: &[Vec<u8>]) -> Vec<PgOutputMsg<'_>> {

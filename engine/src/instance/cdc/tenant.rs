@@ -158,15 +158,14 @@ impl TenantCdcState {
       ev_li,
     };
     let res = engine.tenant_plane().apply_cdc(&guard.ev_li).await;
-    let ev_li = take(&mut guard.ev_li);
     match res {
       Err(err) => {
         log::warn!(
           "anydb: tenant CDC replay failed at ts {}: {err}",
           retry_ts.get()
         );
-        self.queue.borrow_mut().push_retry(retry_ts, ev_li, false);
-        drop(guard);
+        // Keep `ev_li` so `ReplayGuard::drop` is the single backfill path for
+        // both a failed and a cancelled replay.
         Err(retry_ts)
       }
       Ok(_) => {
@@ -181,6 +180,8 @@ impl TenantCdcState {
             st.gap_ts = None;
           }
         }
+        // Applied events must not be re-queued when the guard drops.
+        let _ = take(&mut guard.ev_li);
         drop(guard);
         Ok(())
       }

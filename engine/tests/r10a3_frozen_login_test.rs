@@ -7,7 +7,7 @@ use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbConfig, EngineCtx, PgOrgAuth};
 use anydb_rel_sys::{PrincipalRow, PrincipalRowKey};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
-use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error as TenantErr};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, TenantErr};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
 use hio::MockRuntime;
 use hio_sync::AbortSource;

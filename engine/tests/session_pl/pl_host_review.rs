@@ -320,3 +320,85 @@ fn ar73_02_nested_pl_cursor_and_multichunk_insert_select_on_default_stack() -> T
   })?;
   Ok(())
 }
+
+#[test]
+fn ar73_02_cold_stack_layout_and_2mib_stack_trigger_pl_roundtrip() -> TestResult {
+  use core::{future::Ready, mem::size_of, pin::Pin};
+
+  #[cfg(debug_assertions)]
+  assert_eq!(
+    size_of::<hio_exec::ColdStack<Ready<u64>>>(),
+    size_of::<Pin<Box<Ready<u64>>>>()
+  );
+  #[cfg(not(debug_assertions))]
+  assert_eq!(
+    size_of::<hio_exec::ColdStack<Ready<u64>>>(),
+    size_of::<Ready<u64>>()
+  );
+
+  let handle = std::thread::Builder::new()
+    .name(String::from("ar73_02_2mib"))
+    .stack_size(2 * 1024 * 1024)
+    .spawn(|| -> Result<(), String> {
+      let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+      rt.block_on(async {
+        let instance = support::new_instance(AnyDbConfig::default())
+          .await
+          .map_err(|err| err.to_string())?;
+        let mut session = instance.session().map_err(|err| err.to_string())?;
+
+        sql(session.execute("CREATE TABLE ar73_trig_src (v int)").await)
+          .map_err(|err| err.to_string())?;
+        sql(
+          session
+            .execute("CREATE TABLE ar73_trig_audit (v int)")
+            .await,
+        )
+        .map_err(|err| err.to_string())?;
+        sql(
+          session
+            .execute(
+              r#"
+              CREATE FUNCTION ar73_audit_ins() RETURNS trigger LANGUAGE plpgsql AS $$
+              BEGIN
+                INSERT INTO ar73_trig_audit VALUES (NEW.v + 1);
+                RETURN NEW;
+              END
+              $$;
+              "#,
+            )
+            .await,
+        )
+        .map_err(|err| err.to_string())?;
+        sql(
+          session
+            .execute(
+              "CREATE TRIGGER ar73_audit_tr AFTER INSERT ON ar73_trig_src FOR EACH ROW EXECUTE FUNCTION ar73_audit_ins()",
+            )
+            .await,
+        )
+        .map_err(|err| err.to_string())?;
+        sql(
+          session
+            .execute("INSERT INTO ar73_trig_src SELECT g FROM generate_series(1, 200) AS g")
+            .await,
+        )
+        .map_err(|err| err.to_string())?;
+
+        let out = sql(session.execute("SELECT sum(v) FROM ar73_trig_audit").await)
+          .map_err(|err| err.to_string())?;
+        if out.row_li.first().and_then(|row| row.first()).and_then(Option::as_deref)
+          != Some(b"20300".as_slice())
+        {
+          return Err(format!("unexpected trigger audit sum: {:?}", out.row_li));
+        }
+        Ok(())
+      })
+      .map_err(|err| err.to_string())??;
+      Ok(())
+    })?;
+  match handle.join() {
+    Ok(res) => res.map_err(Into::into),
+    Err(_) => Err("2 MiB stack test thread panicked".into()),
+  }
+}

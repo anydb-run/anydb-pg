@@ -16,7 +16,8 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OrgId, cold_pin};
+use anydb_base::{DatabaseId, OrgId};
+use hio_exec::cold_pin;
 use hio_sync::Notify;
 use ihash::{HashMap, HashSet};
 

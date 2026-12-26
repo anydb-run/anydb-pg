@@ -6,14 +6,13 @@ use core::slice::from_ref;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, WireSecret, cancel_signal_prefix};
-use anydb_cdc::CdcChange;
+use anydb_cdc::{CdcChange, OwnedMutation};
 use anydb_pg_server::{
   Error as AnydbPgServerError, Result as ServerResult,
   cluster::WireCancel,
   notify::{Notification, NotifySender, decode_notification_tag, parse_notify_log_key},
 };
 use anydb_spi_kv::KvStore;
-use anydb_spi_sql::ChangeOp;
 use hio_chan::{AsyncRx, AsyncTx, spsc};
 
 use crate::engine::{EngineCtx, node_id_wire};
@@ -163,10 +162,7 @@ pub(crate) async fn dispatch_infra_signal_li<B: KvStore + Clone + 'static>(
   let mut cancel_out_li: Vec<NodeCancelMsg> = Vec::new();
 
   for change in change_li {
-    if change.op() != ChangeOp::Put {
-      continue;
-    }
-    let Some(value) = change.value() else {
+    let OwnedMutation::Put(value) = &change.change else {
       continue;
     };
     if let Some(parsed) = parse_notify_log_key(&change.key) {

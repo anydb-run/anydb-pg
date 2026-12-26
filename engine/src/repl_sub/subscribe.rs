@@ -1,9 +1,10 @@
 //! Subscription worker loop and initial copy replay.
 
 use anydb_autoid::{KvAutoIdStore, SysIdAllocator};
-use anydb_base::{LeaseOwnerId, TimeoutBudget, UserId, cold_stack};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, UserId};
 use anydb_catalog::{Catalog, SubLease};
 use hio_ctrl::ExpBackoff;
+use hio_exec::cold_stack;
 use hio_sync::AbortSource;
 use log::error;
 

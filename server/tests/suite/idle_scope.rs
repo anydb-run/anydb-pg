@@ -7,9 +7,7 @@ use anydb_base::{AuthCredential, OrgId};
 use anydb_net::Shutdown;
 use anydb_pg_proto::{AuthLookup, FeMessage, ServerSecret};
 use anydb_pg_server::{IdlePoolGroup, Server};
-use anydb_spi_tenant::{
-  ConnLease, EngineAuthSpi, EngineLoginReq, Result as TenantResult, SessionIdentity,
-};
+use anydb_spi_tenant::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity, TenantResult};
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
 use hio_exec::sleep;
 use hio_sync::AbortToken;
@@ -42,7 +40,7 @@ impl EngineAuthSpi for MultiTenantAuth {
     let tenant_id = match org_name {
       "org_a" => TenantId::new(10).expect("tenant 10"),
       "org_b" => TenantId::new(20).expect("tenant 20"),
-      _ => return Err(anydb_spi_tenant::Error::InvalidCredential),
+      _ => return Err(anydb_spi_tenant::TenantErr::InvalidCredential),
     };
     Ok(AuthLookup {
       identity: SessionIdentity {

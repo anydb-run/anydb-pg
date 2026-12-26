@@ -1,6 +1,6 @@
 //! Outbound `pgoutput` sink driven by the shared `engine/cdc` change stream.
 //!
-//! [`PgReplSink`] is the concrete [`ReplSinkSpi`](anydb_spi_sql::ReplSinkSpi)
+//! [`PgReplSink`] is the concrete [`ReplSinkSpi`](anydb_cdc::ReplSinkSpi)
 //! client of `anydb_cdc`: it
 //! consumes an already ordered, old-value-complete `LogicalBatch` and encodes
 //! `pgoutput` v1-v4 frames. Ordering, the `OldValueCache` fallback and the
@@ -10,14 +10,13 @@
 //! The encoding rules live in sibling modules: row projection in [`row`],
 //! relation caching in [`relation`], frame buffering in [`frame`], lease and
 //! PD barrier maintenance in [`lease`], and the
-//! [`ReplSinkSpi`](anydb_spi_sql::ReplSinkSpi) entry points in [`encode`].
+//! [`ReplSinkSpi`](anydb_cdc::ReplSinkSpi) entry points in [`encode`].
 
 use std::{collections::VecDeque, hash::Hash, mem::size_of, rc::Rc};
 
 use anydb_base::now_us;
-use anydb_cdc::CdcChange;
+use anydb_cdc::{CdcChange, CdcOrigin, LogicalMutation, MutationChange, OwnedMutation};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
-use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalMutation};
 use ihash::{HashSet, HashSetExt};
 use wsieve::WSieve;
 
@@ -85,10 +84,10 @@ impl<'a> RowChange<'a> {
   /// Projects one owned CDC change.
   #[must_use]
   pub fn from_change(change: &'a CdcChange) -> Self {
-    let op = match (change.op(), change.old_value.as_deref()) {
-      (ChangeOp::Delete, _) => RowOp::Delete,
-      (ChangeOp::Put, Some(_)) => RowOp::Update,
-      (ChangeOp::Put, None) => RowOp::Insert,
+    let op = match (&change.change, change.old_value.as_deref()) {
+      (OwnedMutation::Delete, _) => RowOp::Delete,
+      (OwnedMutation::Put(_), Some(_)) => RowOp::Update,
+      (OwnedMutation::Put(_), None) => RowOp::Insert,
     };
     Self {
       op,
@@ -102,10 +101,10 @@ impl<'a> RowChange<'a> {
   /// Projects one shared `engine/cdc` mutation.
   #[must_use]
   pub fn from_mutation(mutation: &'a LogicalMutation<'a>) -> Self {
-    let op = match (mutation.op(), mutation.old_value) {
-      (ChangeOp::Delete, _) => RowOp::Delete,
-      (ChangeOp::Put, Some(_)) => RowOp::Update,
-      (ChangeOp::Put, None) => RowOp::Insert,
+    let op = match (mutation.change, mutation.old_value) {
+      (MutationChange::Delete, _) => RowOp::Delete,
+      (MutationChange::Put(_), Some(_)) => RowOp::Update,
+      (MutationChange::Put(_), None) => RowOp::Insert,
     };
     Self {
       op,

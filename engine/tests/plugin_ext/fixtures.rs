@@ -6,7 +6,7 @@ use anydb_pg_engine::QueryOutcome;
 use anydb_pg_proto::PgResult;
 use anydb_spi_plugin::{
   PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost, PluginManifest,
-  PluginOpDef,
+  PluginOpDef, PluginSetBuf,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 
@@ -62,11 +62,11 @@ impl PgPlugin for CustomMathPlugin {
     GUCS
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     if name == "custom_scale_add" {
       return fn_custom_scale_add(arg_li, host);
@@ -74,19 +74,20 @@ impl PgPlugin for CustomMathPlugin {
     Ok(OwnedDatum::Null)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> anydb_spi_plugin::PluginResult<()> {
+    Ok(())
   }
 }
 
-fn fn_custom_scale_add(
+fn fn_custom_scale_add<H: PluginHost + ?Sized>(
   args: &[Datum<'_>],
-  ctx: &mut dyn PluginHost,
+  ctx: &mut H,
 ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   let a = match args[0] {
     Datum::Int4(v) => i64::from(v),
@@ -115,22 +116,23 @@ impl PgPlugin for DepBasePlugin {
     &MANIFEST
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
     _arg_li: &[Datum<'_>],
-    _host: &mut dyn PluginHost,
+    _host: &mut H,
   ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     Ok(OwnedDatum::Null)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> anydb_spi_plugin::PluginResult<()> {
+    Ok(())
   }
 }
 
@@ -154,22 +156,23 @@ impl PgPlugin for DepUserPlugin {
     &MANIFEST
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
     _arg_li: &[Datum<'_>],
-    _host: &mut dyn PluginHost,
+    _host: &mut H,
   ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     Ok(OwnedDatum::Null)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> anydb_spi_plugin::PluginResult<()> {
+    Ok(())
   }
 }
 

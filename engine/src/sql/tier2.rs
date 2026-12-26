@@ -2,10 +2,11 @@
 
 use core::mem::take;
 
-use anydb_base::{DatabaseId, cold_stack};
+use anydb_base::DatabaseId;
 use anydb_pg_parser::{Literal, Parsed, StmtId};
 use anydb_pg_plpgsql::{CallCfg, FunctionKind};
 use anydb_spi_kv::KvStore;
+use hio_exec::cold_stack;
 
 use super::{param::datum_from_text, prelude::*, tier2_lit::*, *};
 use crate::{

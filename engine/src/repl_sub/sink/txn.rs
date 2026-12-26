@@ -61,10 +61,9 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
     let cfg = SqlTxnCfg::new()
       .with_txn_source(txn_source)
       .with_budget(TimeoutBudget::empty());
-    let mut txn = SqlTxn::begin(self.backend.clone(), cfg)
+    let txn = SqlTxn::begin(self.backend.clone(), cfg)
       .await
       .map_err(|err| ReplError::Backend(err.to_string()))?;
-    txn.attach_txid_allocator(Rc::clone(&self.txid_alloc));
     Ok(txn)
   }
 

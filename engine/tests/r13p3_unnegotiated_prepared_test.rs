@@ -7,7 +7,7 @@
 use core::{fmt, time::Duration};
 use std::{cell::RefCell, error, io, net::Ipv4Addr, rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, cold_pin};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
@@ -25,7 +25,7 @@ use anydb_pg_repl::{
 use anydb_pg_server::{Incoming, Listener};
 use anydb_spi_tenant::SessionIdentity;
 use hio::{MockRuntime, Runtime, current_net_core};
-use hio_exec::timeout;
+use hio_exec::{cold_pin, timeout};
 use hio_sync::AbortSource;
 
 mod support;

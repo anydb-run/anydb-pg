@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutBudget;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, auth::try_auth_lookup, engine::CreateRoleSpec};
-use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, Error};
+use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, TenantErr as Error};
 use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 use hio_sync::AbortSource;

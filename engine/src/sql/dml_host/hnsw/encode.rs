@@ -2,7 +2,7 @@
 
 use anydb_catalog::hnsw_intent_key;
 use anydb_index::Handle;
-use anydb_tuple::decode_i64;
+use ordkey::decode_i64_arr;
 
 /// Handle-space byte of an integer primary-key handle.
 pub(super) const HANDLE_SPACE_INT: u8 = 0;
@@ -67,11 +67,10 @@ pub(super) fn decode_marker_key(db_prefix: &[u8], raw: &[u8]) -> Result<MarkerKe
   let (&space, handle_raw) = rest.split_first().ok_or("truncated hnsw marker handle")?;
   let handle = match space {
     HANDLE_SPACE_INT => {
-      if handle_raw.len() != 8 {
-        return Err("invalid hnsw marker integer handle");
-      }
-      let value = decode_i64(handle_raw).map_err(|_| "invalid hnsw marker integer handle")?;
-      Handle::Int(value)
+      let bytes: [u8; 8] = handle_raw
+        .try_into()
+        .map_err(|_| "invalid hnsw marker integer handle")?;
+      Handle::Int(decode_i64_arr(bytes))
     }
     HANDLE_SPACE_COMMON if !handle_raw.is_empty() => Handle::Common(handle_raw.to_vec()),
     _ => return Err("invalid hnsw marker handle space"),

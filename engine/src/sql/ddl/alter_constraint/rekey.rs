@@ -445,7 +445,6 @@ pub(super) async fn rekey_rows_with_ctx<B: KvStore + Clone + 'static>(
     let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
       .await
       .map_err(store_diag)?;
-    engine.attach_txid_allocator(&mut eph, new_meta.org_id, new_meta.db_id);
     let handle_pair_li = apply_rekey_in_txn(
       engine,
       auth,
@@ -534,7 +533,6 @@ pub(in crate::sql::ddl) async fn rekey_back_to_implicit<B: KvStore + Clone + 'st
     let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
       .await
       .map_err(store_diag)?;
-    engine.attach_txid_allocator(&mut eph, implicit_meta.org_id, implicit_meta.db_id);
     let handle_pair_li = apply_rekey_back_in_txn(
       ApplyRekeyBackReq {
         ctx: RekeyCtx {

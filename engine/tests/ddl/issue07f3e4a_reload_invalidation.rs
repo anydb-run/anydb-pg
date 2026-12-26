@@ -27,22 +27,23 @@ impl PgPlugin for FaultPlugin {
     &MANIFEST
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: anydb_spi_plugin::PluginHost + ?Sized>(
     &self,
     _name: &str,
     _arg_li: &[anydb_spi_type::Datum<'_>],
-    _host: &mut dyn anydb_spi_plugin::PluginHost,
+    _host: &mut H,
   ) -> anydb_spi_plugin::PluginResult<anydb_spi_type::OwnedDatum> {
     Ok(anydb_spi_type::OwnedDatum::Null)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: anydb_spi_plugin::PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[anydb_spi_type::OwnedDatum],
-    _host: &mut dyn anydb_spi_plugin::PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<anydb_spi_type::OwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[anydb_spi_type::Datum<'_>],
+    _host: &mut H,
+    _out: &mut anydb_spi_plugin::PluginSetBuf,
+  ) -> anydb_spi_plugin::PluginResult<()> {
+    Ok(())
   }
 }
 
@@ -57,22 +58,23 @@ impl PgPlugin for FaultPlugin2 {
     &MANIFEST
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: anydb_spi_plugin::PluginHost + ?Sized>(
     &self,
     _name: &str,
     _arg_li: &[anydb_spi_type::Datum<'_>],
-    _host: &mut dyn anydb_spi_plugin::PluginHost,
+    _host: &mut H,
   ) -> anydb_spi_plugin::PluginResult<anydb_spi_type::OwnedDatum> {
     Ok(anydb_spi_type::OwnedDatum::Null)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: anydb_spi_plugin::PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[anydb_spi_type::OwnedDatum],
-    _host: &mut dyn anydb_spi_plugin::PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<anydb_spi_type::OwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[anydb_spi_type::Datum<'_>],
+    _host: &mut H,
+    _out: &mut anydb_spi_plugin::PluginSetBuf,
+  ) -> anydb_spi_plugin::PluginResult<()> {
+    Ok(())
   }
 }
 

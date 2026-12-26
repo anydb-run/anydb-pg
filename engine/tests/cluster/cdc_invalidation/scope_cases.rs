@@ -1,6 +1,6 @@
 use anydb_base::OrgId;
 use anydb_pg_proto::ServerSecret;
-use anydb_spi_tenant::{CapMask, Error};
+use anydb_spi_tenant::{CapMask, TenantErr as Error};
 use anydb_spi_type::{DatabaseId, EngineId, PrincipalId, TenantId};
 
 use super::*;

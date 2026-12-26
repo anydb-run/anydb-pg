@@ -7,8 +7,7 @@ use anydb_base::{AuthCredential, DatabaseId, OrgId, RoleId, TimeoutCeiling};
 use anydb_catalog::DatabaseMeta;
 use anydb_pg_proto::{AuthLookup, ServerSecret};
 use anydb_spi_tenant::{
-  ConnLease, EngineAuthSpi, EngineLoginReq, Error as TenantErr, Result as TenantResult,
-  SessionIdentity,
+  ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity, TenantErr, TenantResult,
 };
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, DeadlineMs, EngineId, PrincipalId, TenantId};
 use hio_sync::AbortToken;

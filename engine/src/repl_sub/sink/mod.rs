@@ -1,10 +1,10 @@
 //! Inbound apply sink backed by one core KV store.
 
 use anydb_autoid::{KvAutoIdStore, SysIdAllocator};
-use anydb_base::{RawUsageDelta, TableId, cold_stack};
-use anydb_catalog::TxIdAllocator;
+use anydb_base::{RawUsageDelta, TableId};
 use anydb_spi_kv::KvStore;
 use anydb_trigger::RowImage;
+use hio_exec::cold_stack;
 use hio_sync::Mutex;
 
 use super::*;
@@ -49,8 +49,6 @@ pub struct EmbedInboundSink<B: KvStore + Clone + 'static> {
   auto_id: Rc<AutoIdCache<B>>,
   /// Cluster-global allocator for synthetic row handles of primary-key-less tables.
   row_id_alloc: Option<Rc<SysIdAllocator<KvAutoIdStore<B>>>>,
-  /// Per-database durable write transaction-id allocator.
-  txid_alloc: Rc<TxIdAllocator<B>>,
   /// HNSW graph mutations staged until the inbound transaction commits.
   hnsw_pending: Rc<RefCell<HnswBuffer>>,
   /// Replication-role filter applied to inbound trigger firing.
@@ -93,11 +91,6 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
     db_id: DatabaseId,
     auto_id: Rc<AutoIdCache<B>>,
   ) -> Self {
-    let txid_alloc = Rc::new(TxIdAllocator::new(
-      storage.backend.clone(),
-      org_id.get(),
-      db_id.get(),
-    ));
     Self {
       backend: storage.backend,
       dir,
@@ -110,7 +103,6 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
       tier2: Tier2State::new(),
       auto_id,
       row_id_alloc: None,
-      txid_alloc,
       hnsw_pending: Rc::new(RefCell::new(HnswBuffer::default())),
       repl_role: ReplRole::Origin,
       trigger_cfg: None,
@@ -144,7 +136,6 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   #[must_use]
   pub fn with_trigger_host(mut self, engine: Rc<EngineCtx<B>>, auth: SessionIdentity) -> Self {
     let session_id = engine.tier2.new_session();
-    self.txid_alloc = engine.txid_allocator(self.org_id, self.db_id);
     self.trigger_cfg = Some(TriggerCfg {
       engine,
       auth,

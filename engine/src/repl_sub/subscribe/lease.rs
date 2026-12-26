@@ -6,8 +6,9 @@ use core::{
 };
 use std::time::Instant;
 
-use anydb_base::{LeaseOwnerId, cold_stack};
+use anydb_base::LeaseOwnerId;
 use anydb_catalog::{Catalog, SubLease};
+use hio_exec::cold_stack;
 use hio_sync::AbortSource;
 use log::warn;
 

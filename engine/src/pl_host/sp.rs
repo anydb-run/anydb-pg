@@ -354,14 +354,6 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       .await
       .map_err(store_diag)?;
     self.engine.attach_schema_validator(&mut txn);
-    let (org_id, db_id) = {
-      let auth = self.auth.borrow();
-      (
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-      )
-    };
-    self.engine.attach_txid_allocator(&mut txn, org_id, db_id);
     Ok(txn)
   }
 

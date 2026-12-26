@@ -23,10 +23,9 @@ use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_type::KeyspaceCodec;
-use anydb_tuple::decode_i64;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use ordkey::{encode_i64_arr, prefix_end};
+use ordkey::{decode_i64_arr, encode_i64_arr, prefix_end};
 
 mod support;
 
@@ -206,7 +205,12 @@ async fn live_int_graph(
     let Some(vector) = entry.vector else {
       continue;
     };
-    let id = decode_i64(&entry.raw).map_err(|err| err.to_string())?;
+    let raw_bytes: [u8; 8] = entry
+      .raw
+      .as_slice()
+      .try_into()
+      .map_err(|_| format!("invalid hnsw int handle len {}", entry.raw.len()))?;
+    let id = decode_i64_arr(raw_bytes);
     if out.insert(id, vector).is_some() {
       return Err(format!("duplicate live graph mapping for id {id}").into());
     }

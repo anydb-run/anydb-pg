@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use anydb_base::{BoundedLru, MetaUsageCtx};
+use anydb_base::MetaUsageCtx;
 use anydb_exec::parallel::ParallelClient;
 use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
 use anydb_plan::plan_cache::shared_plan_cache_bytes;
@@ -16,114 +16,6 @@ use super::{
   *,
 };
 use crate::{cdc_feed::CdcOpen, sql::CachedPlanEntry, static_rel::StaticSchemaRegistry};
-
-/// Maximum strong `TxIdAllocator` entries cached per core.
-pub(crate) const TXID_ALLOC_CACHE_CAP: usize = 1_024;
-/// Maximum weak `TxIdAllocator` handles retained for in-flight reuse per core.
-pub(crate) const TXID_ALLOC_WEAK_CAP: usize = 16_384;
-
-/// Generation tag fencing cached `TxIdAllocator` handles against drops and recreates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct TxIdScopeGen {
-  pub(crate) evicted_inv_gen: Option<u64>,
-  pub(crate) dropped_ts: Tso,
-}
-
-type StrongTxIdEntry<B> = (TxIdScopeGen, Rc<TxIdAllocator<B>>);
-type WeakTxIdEntry<B> = (TxIdScopeGen, Weak<TxIdAllocator<B>>);
-
-/// Bounded two-tier cache of durable write-xid allocators.
-///
-/// Strong references live in a bounded LRU; eviction drops an entry immediately
-/// when no external `Rc` exists, or demotes a `Weak` handle while an in-flight
-/// transaction still owns it so concurrent callers reuse the same allocator.
-/// Each entry records [`TxIdScopeGen`] so a drop or same-name recreate never
-/// reuses or falsely evicts a mismatched generation.
-pub(crate) struct TxIdAllocCache<B: KvStore> {
-  hot: BoundedLru<(OrgId, DatabaseId), StrongTxIdEntry<B>>,
-  weak: BoundedLru<(OrgId, DatabaseId), WeakTxIdEntry<B>>,
-}
-
-impl<B: KvStore + Clone + 'static> TxIdAllocCache<B> {
-  pub(crate) fn new() -> Self {
-    Self::with_caps(TXID_ALLOC_CACHE_CAP, TXID_ALLOC_WEAK_CAP)
-  }
-
-  pub(crate) fn with_caps(hot_cap: usize, weak_cap: usize) -> Self {
-    Self {
-      hot: BoundedLru::with_capacity_clamped(hot_cap),
-      weak: BoundedLru::with_capacity_clamped(weak_cap),
-    }
-  }
-
-  /// Returns a live allocator matching `scope_gen`, or builds and caches one.
-  pub(crate) fn get_or_insert(
-    &mut self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    scope_gen: TxIdScopeGen,
-    build: impl FnOnce() -> Rc<TxIdAllocator<B>>,
-  ) -> Rc<TxIdAllocator<B>> {
-    let key = (org_id, db_id);
-    if let Some((entry_gen, alloc)) = self.hot.remove(&key) {
-      if entry_gen == scope_gen {
-        self.insert_hot(key, entry_gen, Rc::clone(&alloc));
-        return alloc;
-      }
-      drop(alloc);
-    }
-    if let Some((entry_gen, weak)) = self.weak.remove(&key)
-      && entry_gen == scope_gen
-      && let Some(alloc) = weak.upgrade()
-    {
-      self.insert_hot(key, entry_gen, Rc::clone(&alloc));
-      return alloc;
-    }
-    let alloc = build();
-    self.insert_hot(key, scope_gen, Rc::clone(&alloc));
-    alloc
-  }
-
-  fn insert_hot(
-    &mut self,
-    key: (OrgId, DatabaseId),
-    scope_gen: TxIdScopeGen,
-    alloc: Rc<TxIdAllocator<B>>,
-  ) {
-    self.weak.remove(&key);
-    if let Some((old_key, (old_gen, old_alloc))) = self.hot.insert(key, (scope_gen, alloc))
-      && Rc::strong_count(&old_alloc) > 1
-    {
-      self
-        .weak
-        .insert(old_key, (old_gen, Rc::downgrade(&old_alloc)));
-    }
-  }
-
-  /// Removes any strong or weak handle of `(org_id, db_id)`.
-  pub(crate) fn evict_db(&mut self, org_id: OrgId, db_id: DatabaseId) {
-    let key = (org_id, db_id);
-    self.hot.remove(&key);
-    self.weak.remove(&key);
-  }
-
-  /// Drops weak entries whose external strong references have all ended.
-  pub(crate) fn prune_dead_weak(&mut self) {
-    let _ = self
-      .weak
-      .remove_where(|_, (_, weak)| weak.strong_count() == 0);
-  }
-
-  #[inline]
-  pub(crate) fn strong_len(&self) -> usize {
-    self.hot.len()
-  }
-
-  #[inline]
-  pub(crate) fn weak_len(&self) -> usize {
-    self.weak.len()
-  }
-}
 
 /// Optional storage planes bound to one engine context.
 #[derive(Default)]
@@ -399,46 +291,22 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     Ok(txn)
   }
 
-  /// Opens one auxiliary write transaction bound to `(org_id, db_id)` with an
-  /// allocated durable write transaction identifier.
+  /// Opens one auxiliary write transaction bound to `(org_id, db_id)` with its
+  /// write transaction identifier materialized.
   ///
   /// # Errors
   ///
-  /// Returns the transaction-begin or transaction-id allocation failure.
+  /// Returns the transaction-begin or write-xid initialization failure.
   pub async fn begin_aux_txn_for_db(
     &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
+    _org_id: OrgId,
+    _db_id: DatabaseId,
     budget: TimeoutBudget,
     owner: Option<u64>,
   ) -> Result<SqlTxn<B>> {
     let mut txn = self.begin_aux_txn_with_owner(budget, owner).await?;
-    self.attach_txid_allocator(&mut txn, org_id, db_id);
     txn.ensure_write_xid().await?;
     Ok(txn)
-  }
-
-  /// Returns this core's cached durable write-xid allocator for `(org_id, db_id)`.
-  pub(crate) fn txid_allocator(&self, org_id: OrgId, db_id: DatabaseId) -> Rc<TxIdAllocator<B>> {
-    let scope_gen = self.txid_scope_gen(org_id, db_id);
-    let backend = self.store.sys_backend.clone();
-    self
-      .catalog
-      .txid_alloc_map
-      .borrow_mut()
-      .get_or_insert(org_id, db_id, scope_gen, || {
-        Rc::new(TxIdAllocator::new(backend, org_id.get(), db_id.get()))
-      })
-  }
-
-  /// Binds a transaction to the durable write-xid allocator of `(org_id, db_id)`.
-  pub(crate) fn attach_txid_allocator(
-    &self,
-    txn: &mut SqlTxn<B>,
-    org_id: OrgId,
-    db_id: DatabaseId,
-  ) {
-    txn.attach_txid_allocator(self.txid_allocator(org_id, db_id));
   }
 
   /// Replaces the core's plugin configuration from a Rust [`PluginSet`].
@@ -558,7 +426,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       acl: RefCell::new(PgAclState::default()),
       auto_id,
       sys_id,
-      txid_alloc_map: RefCell::new(TxIdAllocCache::new()),
       stats_cache: StatsTableCache::new()
         .map_err(|err| Error::Config(Box::new(err.to_string())))?,
       catalog_snap_cache: CatalogSnapCache::new()

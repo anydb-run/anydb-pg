@@ -4,6 +4,7 @@ use core::num::NonZeroU32;
 
 use anydb_base::{ColId, OrgId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, TableMeta};
+use anydb_cdc::OwnedMutation;
 use anydb_pg_proto::{
   OldTuple, PgOutputMsg, PgOutputVersion, ReplFrame, ReplMsg, ReplStreamSpi, TupleValue,
 };
@@ -11,7 +12,6 @@ use anydb_pg_repl::{
   ChangeBatch, LsnTsoCodec, MetaEvent, PgReplStream, ReplBackend, StreamSetup, StreamingMode,
   TRUNCATE_RESTART_IDENTITY,
 };
-use anydb_spi_sql::ChangeOp;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -62,17 +62,15 @@ fn start_lsn_skips_a_transaction_at_the_boundary() {
       cdc_event(
         100,
         10,
-        ChangeOp::Put,
+        OwnedMutation::Put(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
         key.clone(),
-        Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
         None,
       ),
       cdc_event(
         101,
         11,
-        ChangeOp::Put,
+        OwnedMutation::Put(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(2))])),
         key.clone(),
-        Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(2))])),
         None,
       ),
     ],
@@ -118,20 +116,18 @@ fn publisher_emits_type_relation_and_old_tuple() {
       cdc_event(
         100,
         10,
-        ChangeOp::Put,
+        OwnedMutation::Put(insert_row.clone()),
         key.clone(),
-        Some(insert_row.clone()),
         None,
       ),
       cdc_event(
         200,
         20,
-        ChangeOp::Put,
+        OwnedMutation::Put(update_row),
         key.clone(),
-        Some(update_row),
         Some(insert_row),
       ),
-      cdc_event(300, 30, ChangeOp::Delete, key, None, Some(delete_row)),
+      cdc_event(300, 30, OwnedMutation::Delete, key, Some(delete_row)),
     ],
     meta_li: Vec::new(),
     resolved_ts: 300,
@@ -201,9 +197,8 @@ fn truncate_of_one_commit_follows_its_dml() {
     event_li: vec![cdc_event(
       400,
       40,
-      ChangeOp::Put,
+      OwnedMutation::Put(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       key.clone(),
-      Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       None,
     )],
     meta_li: vec![MetaEvent::Truncate {
@@ -242,7 +237,7 @@ fn missing_old_value_fails_instead_of_inserting() {
   backend.insert_table(table_meta());
   let key = row_key(4_096);
   backend.push_batch(ChangeBatch {
-    event_li: vec![cdc_event(100, 10, ChangeOp::Delete, key, None, None)],
+    event_li: vec![cdc_event(100, 10, OwnedMutation::Delete, key, None)],
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
@@ -277,9 +272,8 @@ fn stream_buffer_bound_is_enforced() {
     event_li: vec![cdc_event(
       100,
       10,
-      ChangeOp::Put,
+      OwnedMutation::Put(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       key.clone(),
-      Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       None,
     )],
     meta_li: Vec::new(),
@@ -358,7 +352,7 @@ fn key_tuple_is_full_width_when_the_key_is_not_first() {
     ],
   );
   backend.push_batch(ChangeBatch {
-    event_li: vec![cdc_event(100, 10, ChangeOp::Delete, key, None, Some(value))],
+    event_li: vec![cdc_event(100, 10, OwnedMutation::Delete, key, Some(value))],
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
@@ -392,16 +386,15 @@ fn unresolved_batch_does_not_end_the_stream() {
     event_li: vec![cdc_event(
       300,
       30,
-      ChangeOp::Put,
+      OwnedMutation::Put(payload.clone()),
       key.clone(),
-      Some(payload.clone()),
       None,
     )],
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
   backend.push_batch(ChangeBatch {
-    event_li: vec![cdc_event(200, 20, ChangeOp::Put, key, Some(payload), None)],
+    event_li: vec![cdc_event(200, 20, OwnedMutation::Put(payload), key, None)],
     meta_li: Vec::new(),
     resolved_ts: 300,
   });
@@ -430,9 +423,8 @@ fn poll_position_follows_the_resolved_watermark_only() {
     event_li: vec![cdc_event(
       300,
       30,
-      ChangeOp::Put,
+      OwnedMutation::Put(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       key.clone(),
-      Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       None,
     )],
     meta_li: Vec::new(),
@@ -487,9 +479,8 @@ fn publisher_skips_unpublished_table() {
     event_li: vec![cdc_event(
       200,
       20,
-      ChangeOp::Put,
+      OwnedMutation::Put(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       key.clone(),
-      Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       None,
     )],
     meta_li: Vec::new(),
@@ -536,17 +527,15 @@ fn unchanged_identity_key_omits_the_old_tuple() {
       cdc_event(
         100,
         10,
-        ChangeOp::Put,
+        OwnedMutation::Put(insert_row.clone()),
         key.clone(),
-        Some(insert_row.clone()),
         None,
       ),
       cdc_event(
         200,
         20,
-        ChangeOp::Put,
+        OwnedMutation::Put(update_row),
         key,
-        Some(update_row),
         Some(insert_row),
       ),
     ],

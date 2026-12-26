@@ -4,7 +4,7 @@ use anydb_base::{DatabaseId, OrgId};
 use anydb_catalog::Error as CatalogError;
 use anydb_pg_engine::{Error as RuntimeError, auth::resolve_auth_error};
 use anydb_spi_kv::KvErr;
-use anydb_spi_tenant::Error as TenantErr;
+use anydb_spi_tenant::TenantErr;
 
 type TestResult = Result<(), String>;
 

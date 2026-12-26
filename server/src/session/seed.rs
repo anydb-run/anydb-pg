@@ -4,13 +4,13 @@ use core::time::Duration;
 use std::{cell::Cell, rc::Rc};
 
 use anydb_base::TimeoutKind;
-pub(crate) use anydb_base::cold_pin as pinned;
 use anydb_net::{CancelRegistry, NetTcpStream};
 use anydb_pg_net::Conn;
 use anydb_spi_net::IdleParkReq as SpiIdleParkReq;
 use anydb_spi_tenant::SessionIdentity;
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
 use hio::tls::TlsState;
+pub(crate) use hio_exec::cold_pin as pinned;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::HashSet;

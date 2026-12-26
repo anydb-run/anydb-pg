@@ -8,17 +8,11 @@
 use core::future::{Future, ready};
 
 use anydb_base::OrgId;
-use anydb_catalog::TableMeta;
+use anydb_catalog::{TableMeta, table_id_of};
 use anydb_cdc::CdcChange;
-use anydb_tuple::{TABLE_PREFIX, decode_i64};
+use anydb_tuple::{ID_LEN, PREFIX_LEN, ROW_TAG};
 
 use crate::error::Result;
-
-/// Record marker shared by every table row key.
-const ROW_SEP: [u8; 2] = *b"_r";
-
-/// Length of `t<table>_r`.
-const KEY_PREFIX_LEN: usize = 1 + 8 + 2;
 
 /// One metadata change merged into the data stream order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,18 +76,14 @@ pub struct EventKey<'a> {
 /// Returns `None` for anything that is not a user table record: catalog keys,
 /// index keys, metadata keys and system tables never reach a logical stream.
 pub fn parse_event_key(key: &[u8]) -> Option<EventKey<'_>> {
-  if key.first() != Some(&TABLE_PREFIX) {
-    return None;
-  }
-  let raw_id = key.get(1..1 + 8)?;
-  let phys_table_id = decode_i64(raw_id).ok()?;
+  let phys_table_id = table_id_of(key)?;
   if phys_table_id < anydb_catalog::FIRST_USER_PHYS_TABLE_ID {
     return None;
   }
-  if key.get(1 + 8..KEY_PREFIX_LEN) != Some(ROW_SEP.as_slice()) {
+  if key.get(1 + ID_LEN).copied() != Some(ROW_TAG) {
     return None;
   }
-  let tail = key.get(KEY_PREFIX_LEN..)?;
+  let tail = key.get(PREFIX_LEN..)?;
   if tail.is_empty() {
     return None;
   }

@@ -10,7 +10,6 @@ use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_rel_sys::{CredentialRow, PrincipalPgRow, TenantRow};
-use anydb_spi_proto::ServerModule;
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn, StaticTable};
 use anydb_spi_tenant::CapMask;
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};

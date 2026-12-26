@@ -1,9 +1,11 @@
-use std::mem::take;
+use core::{future::poll_fn, mem::take, pin::pin, task::Poll};
 
 use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, RawPair};
+use anydb_cdc::{CdcChangeBatch, OwnedMutation};
 use anydb_net::PID_NODE_MASK;
 use anydb_pg_server::cluster::WireCancel;
 use hio_chan::{AsyncRx, spsc};
+use hio_exec::yield_now;
 
 use super::{
   fanout::{NodeCancelMsg, NodeNotifyMsg, apply_fanout_cancel, deliver_fanout_notify},
@@ -341,10 +343,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListen
     let prefix = cancel_signal_prefix(local_node_id(&self.engine));
     let mut row_li = Vec::new();
     for change in &batch.change_li {
-      if change.op() != ChangeOp::Put {
-        continue;
-      }
-      let Some(value) = change.value() else {
+      let OwnedMutation::Put(value) = &change.change else {
         continue;
       };
       if !change.key.starts_with(&prefix) {
@@ -585,6 +584,72 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListen
     self.invalid = false;
     Ok(())
   }
+  /// Applies one decoded CDC batch and returns whether any change row arrived.
+  fn deliver_notify_batch(&mut self, batch: &CdcChangeBatch) -> bool {
+    self.checkpoint = self.checkpoint.max(batch.resolved_ts);
+    let mut saw_change = false;
+    for change in &batch.change_li {
+      saw_change = true;
+      let OwnedMutation::Put(value) = &change.change else {
+        continue;
+      };
+      let Some(parsed) = parse_notify_log_key(&change.key) else {
+        continue;
+      };
+      let Ok((sender_pid, sender, notification)) = decode_notification_tag(value) else {
+        continue;
+      };
+      // The publisher's own core fanned the notice out synchronously at
+      // commit. Full node and core ids are compared so neither a sibling core
+      // of the same node nor a node whose low pid bits collide can be mistaken
+      // for the publisher.
+      if sender.node_id == node_id_wire(self.engine.node_id)
+        && u32::try_from(self.engine.cluster.core_id.get()).ok() == Some(sender.core_id)
+      {
+        continue;
+      }
+      self
+        .engine
+        .tier2
+        .deliver_from(sender_pid, parsed.org, parsed.db, from_ref(&notification));
+    }
+    saw_change
+  }
+
+  /// Drains already-ready batches from the feed without blocking.
+  async fn drain_ready_feed(&mut self) -> ServerResult<bool> {
+    const MAX_READY_DRAIN: usize = 16;
+    let mut saw_change = false;
+    for _ in 0..MAX_READY_DRAIN {
+      let NotifySource::Feed(cdc) = &mut self.source else {
+        break;
+      };
+      let ready = {
+        let mut fut = pin!(cdc.next());
+        poll_fn(|cx| match fut.as_mut().poll(cx) {
+          Poll::Ready(out) => Poll::Ready(Some(out)),
+          Poll::Pending => Poll::Ready(None),
+        })
+        .await
+      };
+      let Some(res) = ready else {
+        break;
+      };
+      let batch = match res {
+        Ok(Some(batch)) => batch,
+        Ok(None) => {
+          self.invalid = true;
+          return Err(AnydbPgServerError::State("notify feed ended"));
+        }
+        Err(err) => {
+          self.invalid = true;
+          return Err(err.into());
+        }
+      };
+      saw_change |= self.deliver_notify_batch(&batch);
+    }
+    Ok(saw_change)
+  }
 }
 
 impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi
@@ -594,7 +659,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi
     if self.invalid {
       self.rebuild().await?;
     }
-    let batch = match &mut self.source {
+    let first = match &mut self.source {
       NotifySource::Fanout(rx) => {
         let msg = rx
           .recv()
@@ -624,33 +689,13 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi
         }
       },
     };
-    self.checkpoint = self.checkpoint.max(batch.resolved_ts);
-    for change in &batch.change_li {
-      if change.op() != ChangeOp::Put {
-        continue;
-      }
-      let Some(value) = change.value() else {
-        continue;
-      };
-      let Some(parsed) = parse_notify_log_key(&change.key) else {
-        continue;
-      };
-      let Ok((sender_pid, sender, notification)) = decode_notification_tag(value) else {
-        continue;
-      };
-      // The publisher's own core fanned the notice out synchronously at
-      // commit. Full node and core ids are compared so neither a sibling core
-      // of the same node nor a node whose low pid bits collide can be mistaken
-      // for the publisher.
-      if sender.node_id == node_id_wire(self.engine.node_id)
-        && u32::try_from(self.engine.cluster.core_id.get()).ok() == Some(sender.core_id)
-      {
-        continue;
-      }
-      self
-        .engine
-        .tier2
-        .deliver_from(sender_pid, parsed.org, parsed.db, from_ref(&notification));
+    let mut saw_change = self.deliver_notify_batch(&first);
+    saw_change |= self.drain_ready_feed().await?;
+    if !saw_change {
+      // Allow a background `BackgroundCdcFeed` poller one turn to advance past
+      // any empty pre-buffered batches once the ready ring has been drained.
+      yield_now().await;
+      let _ = self.drain_ready_feed().await?;
     }
     Ok(())
   }

@@ -3,7 +3,6 @@
 use core::str::FromStr;
 
 use anydb_pg_proto::{DynamicOidMap, PgLsn, PgOutputVersion, ReplMsg, quote_ident};
-use anydb_spi_sql::ReplicaTag;
 use hio::{Either, select};
 use hio_sync::AbortToken;
 
@@ -12,7 +11,7 @@ use crate::{
   lsn::{LsnTsoCodec, lsn_text},
   repl_client::PgReplClient,
   snapshot::SnapshotAction,
-  source::{PgReplBatch, PgReplSource},
+  source::{PgReplBatch, PgReplSource, REPLICA_ORIGIN},
   subscriber::{
     cfg::SubscriberCfg,
     decode::{InboundSink, error_text, parse_data_row, text},
@@ -346,7 +345,7 @@ impl PgReplSubscriber {
         ReplMsg::XLogData { data, .. } => {
           let record_li = [data];
           let batch = PgReplBatch {
-            source_tag: ReplicaTag::MIN,
+            source_tag: REPLICA_ORIGIN,
             record_li: &record_li,
             // The publisher WAL position only seeds diagnostics; the durable
             // checkpoint comes from the applied commit records themselves.

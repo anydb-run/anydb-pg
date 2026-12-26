@@ -37,7 +37,6 @@ use anydb_pg_server::{
 };
 use anydb_pg_sysview::{ActivityMeta, BackendSignal, BackendSignalKind, ReplicationMeta};
 use anydb_spi_kv::KvStore;
-use anydb_spi_sql::ChangeOp;
 use anydb_spi_type::EngineId;
 pub(crate) use cancel::SessionCancel;
 pub use cancel::{EmbedCancelListener, EmbedNotifyListener};

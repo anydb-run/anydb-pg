@@ -1,14 +1,13 @@
-//! Inbound `pgoutput` source driven by the shared `ReplSourceSpi` contract.
+//! Inbound `pgoutput` applier tagging replicated writes against echo loops.
 //!
 //! [`PgReplSource`] applies the decoded upstream change records of one
-//! `CREATE SUBSCRIPTION` batch through [`ReplSourceSpi::apply_batch`]. Every
+//! `CREATE SUBSCRIPTION` batch through [`PgReplSource::apply_batch_abortable`]. Every
 //! record must carry [`CdcOrigin::Replica`] with the source's own tag, so a
 //! local `engine/cdc` feed filters the applied writes and bidirectional
 //! replication can never echo.
 
+use anydb_cdc::CdcOrigin;
 use anydb_pg_proto::PgOutputVersion;
-use anydb_spi_sql::{ReplSourceSpi, ReplicaTag, SqlErr, SqlResult};
-use anydb_spi_type::EngineId;
 use hio_sync::AbortToken;
 
 use crate::{
@@ -20,15 +19,18 @@ use crate::{
 ///
 /// The CDC pipeline drops events whose `txn_source & 0xFF != 0` when loop
 /// filtering is on, which is what keeps two-way replication from echoing forever.
-pub const REPL_SOURCE_TAG: u8 = ReplicaTag::MIN.get();
+pub const REPL_SOURCE_TAG: u8 = 1;
+
+/// Canonical [`CdcOrigin`] assigned to inbound replication writes.
+pub const REPLICA_ORIGIN: CdcOrigin = CdcOrigin::from_txn_source(REPL_SOURCE_TAG as u64);
 
 /// Inbound `txn_source` tag value of one replication transaction.
 pub const REPL_INBOUND_SOURCE: u64 = REPL_SOURCE_TAG as u64;
 
 /// Native batch of decoded `pgoutput` records from one publisher transaction.
 pub struct PgReplBatch<'a> {
-  /// Anti-loop tag the applier writes onto the resulting KV mutations.
-  pub source_tag: ReplicaTag,
+  /// Anti-loop origin tag checked before applying the batch.
+  pub source_tag: CdcOrigin,
   /// Decoded `pgoutput` frames in publisher order.
   pub record_li: &'a [&'a [u8]],
   /// Publisher WAL position after the last record of this batch.
@@ -63,13 +65,18 @@ impl<'a, S: InboundSink> PgReplSource<'a, S> {
     self.state.applied_lsn()
   }
 
+  /// Applies a decoded upstream batch without cancellation polling.
+  pub async fn apply_batch(&mut self, batch: &PgReplBatch<'_>) -> Result<u64> {
+    self.apply_batch_abortable(batch, None).await
+  }
+
   /// Applies a decoded upstream batch with cooperative cancellation polling.
   pub async fn apply_batch_abortable(
     &mut self,
     batch: &PgReplBatch<'_>,
     abort: Option<&AbortToken>,
   ) -> Result<u64> {
-    if batch.source_tag != ReplicaTag::MIN {
+    if batch.source_tag != REPLICA_ORIGIN {
       return Err(Error::Protocol(
         "inbound batch is not tagged as a replica write".into(),
       ));
@@ -92,29 +99,6 @@ impl<'a, S: InboundSink> PgReplSource<'a, S> {
   }
 }
 
-impl<'p, S: InboundSink> ReplSourceSpi for PgReplSource<'p, S> {
-  const ENGINE: EngineId = EngineId::PG;
-  type Batch<'b> = PgReplBatch<'b>;
-  type Checkpoint = u64;
-
-  #[inline]
-  fn txn_source_tag(&self) -> ReplicaTag {
-    ReplicaTag::MIN
-  }
-
-  async fn apply_batch<'b>(&mut self, batch: &'b PgReplBatch<'b>) -> SqlResult<u64> {
-    self
-      .apply_batch_abortable(batch, None)
-      .await
-      .map_err(SqlErr::from)
-  }
-
-  #[inline]
-  fn checkpoint(&self) -> u64 {
-    self.checkpoint
-  }
-}
-
 /// Owned inbound applier with no borrow of a foreign decoding state.
 ///
 /// [`PgReplSource`] borrows both the decoding state and the sink for the
@@ -122,7 +106,7 @@ impl<'p, S: InboundSink> ReplSourceSpi for PgReplSource<'p, S> {
 /// `ServerModule` needs a self-contained value instead, so this
 /// wrapper owns the state and the sink and delegates every batch to a
 /// short-lived [`PgReplSource`]. The applied LSN of `state` is the single
-/// source of truth for [`ReplSourceSpi::checkpoint`], so a batch that fails
+/// source of truth for [`PgOwnedReplSource::applied_lsn`], so a batch that fails
 /// after committing some of its transactions never reports a stale position.
 pub struct PgOwnedReplSource<S: InboundSink> {
   state: InboundState,
@@ -149,6 +133,11 @@ impl<S: InboundSink> PgOwnedReplSource<S> {
     self.state.applied_lsn()
   }
 
+  /// Applies a decoded upstream batch without cancellation polling.
+  pub async fn apply_batch(&mut self, batch: &PgReplBatch<'_>) -> Result<u64> {
+    self.apply_batch_abortable(batch, None).await
+  }
+
   /// Applies a decoded upstream batch with cooperative cancellation polling.
   pub async fn apply_batch_abortable(
     &mut self,
@@ -158,28 +147,5 @@ impl<S: InboundSink> PgOwnedReplSource<S> {
     PgReplSource::new(&mut self.state, &mut self.sink)
       .apply_batch_abortable(batch, abort)
       .await
-  }
-}
-
-impl<S: InboundSink> ReplSourceSpi for PgOwnedReplSource<S> {
-  const ENGINE: EngineId = EngineId::PG;
-  type Batch<'b> = PgReplBatch<'b>;
-  type Checkpoint = u64;
-
-  #[inline]
-  fn txn_source_tag(&self) -> ReplicaTag {
-    ReplicaTag::MIN
-  }
-
-  async fn apply_batch<'b>(&mut self, batch: &'b PgReplBatch<'b>) -> SqlResult<u64> {
-    self
-      .apply_batch_abortable(batch, None)
-      .await
-      .map_err(SqlErr::from)
-  }
-
-  #[inline]
-  fn checkpoint(&self) -> u64 {
-    self.state.applied_lsn()
   }
 }

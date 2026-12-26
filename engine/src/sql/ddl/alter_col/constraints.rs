@@ -662,9 +662,6 @@ async fn backfill_inline_unique_index<B: KvStore + Clone + 'static>(
   let mut txn = SqlTxn::begin(env.engine.backend.clone(), cfg)
     .await
     .map_err(store_diag)?;
-  env
-    .engine
-    .attach_txid_allocator(&mut txn, meta.org_id, meta.db_id);
   for (raw_key, val_li) in row_li {
     let handle = store.decode_row_handle(raw_key).map_err(store_diag)?;
     let idx_row = index_row_from_val_li(val_li);
@@ -698,9 +695,6 @@ async fn rekey_for_new_pk<B: KvStore + Clone + 'static>(
   let mut txn = SqlTxn::begin(env.engine.backend.clone(), cfg)
     .await
     .map_err(store_diag)?;
-  env
-    .engine
-    .attach_txid_allocator(&mut txn, new_meta.org_id, new_meta.db_id);
   let _ = apply_rekey_in_txn(
     env.engine,
     env.auth,

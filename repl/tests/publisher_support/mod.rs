@@ -7,13 +7,12 @@ use anydb_base::{
   ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, Tso,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
-use anydb_cdc::{CdcChange, OwnedMutation};
+use anydb_cdc::{CdcChange, CdcOrigin, OwnedMutation};
 use anydb_pg_proto::PgOutputVersion;
 use anydb_pg_repl::{
   ChangeBatch, Origin, ReplBackend, ReplConfig, ReplWrite, Result, SlotState, StreamSetup,
   StreamingMode, slot_key,
 };
-use anydb_spi_sql::{CdcOrigin, ChangeOp};
 use anydb_spi_type::KeyspaceId;
 use anydb_store::encode_row_xmin;
 use anydb_tuple::{RowKeyAad, record_prefix_arr};
@@ -230,15 +229,10 @@ pub fn config() -> ReplConfig {
 pub fn cdc_event(
   commit_ts: u64,
   start_ts: u64,
-  op: ChangeOp,
+  change: OwnedMutation,
   key: Vec<u8>,
-  value: Option<Vec<u8>>,
   old_value: Option<Vec<u8>>,
 ) -> CdcChange {
-  let change = match op {
-    ChangeOp::Put => OwnedMutation::Put(value.unwrap_or_default()),
-    ChangeOp::Delete => OwnedMutation::Delete,
-  };
   CdcChange {
     change,
     key,

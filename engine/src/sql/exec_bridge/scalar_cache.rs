@@ -1,15 +1,19 @@
 //! Per-provider `(scope, name, arity)` cache of static/tagged/dynamic scalar plugin targets
 //! and scope/epoch-invalidated `pg_trgm` threshold values.
 
-use core::{cell::RefCell, str::from_utf8};
+use core::{cell::RefCell, mem::take, str::from_utf8};
 use std::rc::Rc;
 
+use anydb_base::OwnedDatum;
 #[cfg(feature = "pg_trgm")]
 use anydb_plugin::PgTrgmPlugin;
 use anydb_plugin_core::{PluginFuncHandler, PluginRegistry, ScalarPluginFn};
-use anydb_spi_plugin::{PluginScope, ScalarPluginFnPtr, ScalarTaggedFnPtr};
+use anydb_spi_plugin::{PluginScope, PluginSetBuf, ScalarPluginFnPtr, ScalarTaggedFnPtr};
+use anydb_spi_type::Datum as SpiDatum;
 use hipstr::LocalHipStr;
 use wsieve::WSieve;
+
+use crate::static_rel::{encode_base_numerics, fill_borrowed_spi_args, spi_to_base_datum};
 
 /// Maximum number of per-(scope, name, arity) scalar targets cached on one provider.
 const MAX_SCALAR_TARGET_CACHE: usize = 32;
@@ -296,4 +300,75 @@ fn load_trgm_thresh(
     return PgTrgmPlugin::parse_threshold(key, reg.get_guc_in(scope, key), default);
   }
   Ok(default)
+}
+
+/// Borrows `arg_li` as SPI datums onto stack or scratch storage before running `f`.
+pub(super) fn with_borrowed_spi_args<R>(
+  numeric_scratch: &RefCell<Vec<u8>>,
+  numeric_span_scratch: &RefCell<Vec<NumericSpan>>,
+  arg_li: &[OwnedDatum],
+  f: impl FnOnce(&[SpiDatum<'_>]) -> R,
+) -> R {
+  let has_numeric = arg_li
+    .iter()
+    .any(|datum| matches!(datum, OwnedDatum::Numeric(_)));
+  let mut num_buf = if has_numeric {
+    let mut buf = take(&mut *numeric_scratch.borrow_mut());
+    let mut spans = take(&mut *numeric_span_scratch.borrow_mut());
+    encode_base_numerics(arg_li, &mut buf, &mut spans);
+    Some((buf, spans))
+  } else {
+    None
+  };
+  let (numeric_slice, span_slice): (&[u8], &[NumericSpan]) = match num_buf.as_ref() {
+    Some((buf, spans)) => (buf.as_slice(), spans.as_slice()),
+    None => (&[], &[]),
+  };
+
+  let outcome = if arg_li.len() <= INLINE_SCALAR_ARG_CAP {
+    let mut stack_args = [SpiDatum::Null; INLINE_SCALAR_ARG_CAP];
+    let borrowed = &mut stack_args[..arg_li.len()];
+    fill_borrowed_spi_args(arg_li, borrowed, numeric_slice, span_slice);
+    f(borrowed)
+  } else {
+    let mut heap_args = vec![SpiDatum::Null; arg_li.len()];
+    fill_borrowed_spi_args(arg_li, &mut heap_args, numeric_slice, span_slice);
+    f(&heap_args)
+  };
+
+  if let Some((mut buf, mut spans)) = num_buf.take() {
+    buf.clear();
+    spans.clear();
+    let mut buf_slot = numeric_scratch.borrow_mut();
+    if buf.capacity() > buf_slot.capacity() {
+      *buf_slot = buf;
+    }
+    let mut span_slot = numeric_span_scratch.borrow_mut();
+    if spans.capacity() > span_slot.capacity() {
+      *span_slot = spans;
+    }
+  }
+
+  outcome
+}
+
+/// Converts a populated [`PluginSetBuf`] into engine-owned rows while keeping capacity reusable.
+pub(super) fn drain_set_buf_rows(set_buf: &mut PluginSetBuf) -> Vec<Vec<OwnedDatum>> {
+  let row_cnt = set_buf.row_cnt();
+  let col_cnt = set_buf.col_cnt();
+  let mut rows = Vec::with_capacity(row_cnt);
+  if row_cnt > 0 && col_cnt > 0 {
+    let mut cells = set_buf.cell_li.drain(..);
+    for _ in 0..row_cnt {
+      let mut row = Vec::with_capacity(col_cnt);
+      for _ in 0..col_cnt {
+        if let Some(cell) = cells.next() {
+          row.push(spi_to_base_datum(cell));
+        }
+      }
+      rows.push(row);
+    }
+  }
+  set_buf.clear();
+  rows
 }

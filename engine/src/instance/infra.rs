@@ -76,16 +76,12 @@ impl SsiGcCursor {
 /// workers stopped and sessions released, so the lease never disappears while
 /// local holders are still expected to exist.
 pub(crate) async fn finish_node_shutdown<B: KvStore + Clone + 'static>(engine: &Rc<EngineCtx<B>>) {
-  if let Err(err) = flush_engine_table_locks(engine, TimeoutBudget::empty()).await {
+  let budget = usage_flush_budget();
+  if let Err(err) = flush_engine_table_locks(engine, budget).await {
     log::warn!("anydb: table lock shutdown cleanup failed: {}", err.message);
   }
   for _ in 0..8 {
-    match engine
-      .catalog
-      .kv
-      .flush_table_lock_pending(TimeoutBudget::empty())
-      .await
-    {
+    match engine.catalog.kv.flush_table_lock_pending(budget).await {
       Ok(true) => hio::maybe_yield().await,
       Ok(false) => break,
       Err(err) => {
@@ -97,7 +93,7 @@ pub(crate) async fn finish_node_shutdown<B: KvStore + Clone + 'static>(engine: &
   // A clean shutdown drops the node heartbeat immediately instead of leaving
   // it to expire after the lease TTL; a failed release is reported because
   // the row then lingers until it expires.
-  if let Err(err) = engine.release_node_lease(TimeoutBudget::empty()).await {
+  if let Err(err) = engine.release_node_lease(budget).await {
     log::warn!("anydb: node lease release failed during shutdown: {err}");
   }
 }
@@ -262,7 +258,11 @@ pub async fn gc_ssi_epoch_tick_with_page_max<B: KvStore + Clone + 'static>(
   }
 
   let catalog_begin = table_boundary(SYS_META_OBJ);
-  let catalog_end = prefix_end(&catalog_begin).unwrap_or_else(|| vec![b'u']);
+  let catalog_end = if let Some(end) = prefix_end(&catalog_begin) {
+    end
+  } else {
+    vec![b'u']
+  };
   while page_left > 0 && budget.expired_kind(Instant::now()).is_none() {
     let scan_begin = if cursor.catalog_cursor.is_empty() {
       catalog_begin.clone()
@@ -368,7 +368,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
   pub fn compact_usage(&mut self) -> u64 {
     self.engine.flush_local_usage();
     let folded = self.usage_collector.drain_limit(usize::MAX);
-    u64::try_from(folded).unwrap_or(u64::MAX)
+    u64::try_from(folded).map_or(u64::MAX, |v| v)
   }
 
   /// KV-backed usage store of this instance.
@@ -477,7 +477,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
     sent = sent.saturating_add(pumped);
     self.invalidation_cnt = self
       .invalidation_cnt
-      .saturating_add(u64::try_from(pumped).unwrap_or(u64::MAX));
+      .saturating_add(u64::try_from(pumped).map_or(u64::MAX, |v| v));
     self.flush_usage_store(false).await?;
     // Worker requests are drained on every tick so a producer never blocks on a
     // full ring; queued GC work is folded into the periodic lease renewal below.

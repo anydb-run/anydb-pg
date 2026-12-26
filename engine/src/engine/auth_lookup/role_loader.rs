@@ -1,22 +1,19 @@
 //! Index-targeted single-role and name-lookup helpers for `_sys` authentication.
 
-use std::time::Instant;
-
 use anydb_base::{DatabaseId, OrgId, RoleId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_rel_sys::{
   CredentialRow, CredentialRowKey, GrantRow, GrantRowKey, PrincipalMemberRow,
   PrincipalMemberRowKey, PrincipalPgRow, PrincipalPgRowKey, PrincipalRow, PrincipalRowKey,
   TenantRow, TenantRowKey,
 };
-use anydb_spi_kv::{KeyRange as KvKeyRange, KvStore};
-use anydb_spi_rel::{RelKey, RelRow, RelStaticTable, RelTxn, ShardKey};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{RelKey, RelStaticTable, RelTxn, ShardKey};
 use anydb_spi_tenant::CapMask;
 use anydb_spi_type::{
-  DatabaseId as AnydbSpiTypeDatabaseId, Datum, EngineId, IndexId, SchemaId, TableId, TenantId,
+  DatabaseId as AnydbSpiTypeDatabaseId, Datum, EngineId, IndexId, SchemaId, TenantId,
 };
-use anydb_store::{KvRelEngine, try_encode_spi_key_col};
+use anydb_store::KvRelEngine;
 use ihash::{HashMap, HashSet};
-use ordkey::prefix_end;
 
 use super::{
   cache::{scan_tenant_table, tenant_meta_from_row},
@@ -24,87 +21,13 @@ use super::{
 };
 use crate::{Error as RuntimeError, Result as RuntimeResult, engine::EngineCtx};
 
-const ROLE_SCAN_LIMIT: usize = 4_096;
-
-fn sys_shard_index_prefix(tenant_id: TenantId, table: TableId, index: IndexId, tag: u8) -> Vec<u8> {
-  let shard = ShardKey::from_u64(tenant_id.get());
-  let mut buf = Vec::with_capacity(2 + shard.as_slice().len() + 8 + 1 + 8 + 1);
-  buf.push(b's');
-  buf.push(u8::try_from(shard.as_slice().len()).unwrap_or(8));
-  buf.extend_from_slice(shard.as_slice());
-  buf.extend_from_slice(&table.get().to_be_bytes());
-  buf.push(b'i');
-  buf.extend_from_slice(&index.get().to_be_bytes());
-  buf.push(tag);
-  buf
-}
-
-fn sys_unique_index_key(
-  tenant_id: TenantId,
-  table: TableId,
-  index: IndexId,
-  col_li: &[Datum<'_>],
-) -> RuntimeResult<Vec<u8>> {
-  let mut buf = sys_shard_index_prefix(tenant_id, table, index, b'u');
-  try_encode_spi_key_col(col_li, &mut buf)?;
-  Ok(buf)
-}
-
-fn sys_non_unique_index_prefix(
-  tenant_id: TenantId,
-  table: TableId,
-  index: IndexId,
-  col_li: &[Datum<'_>],
-) -> RuntimeResult<Vec<u8>> {
-  let mut buf = sys_shard_index_prefix(tenant_id, table, index, b'n');
-  try_encode_spi_key_col(col_li, &mut buf)?;
-  buf.push(0);
-  Ok(buf)
-}
-
-fn extract_non_unique_handle(prefix_len: usize, key: &[u8]) -> Option<&[u8]> {
-  let tail = key.get(prefix_len..)?;
-  let split = tail.len().checked_sub(4)?;
-  let len_raw: [u8; 4] = tail.get(split..)?.try_into().ok()?;
-  let handle_len = u32::from_be_bytes(len_raw) as usize;
-  let handle = tail.get(..split)?;
-  (handle.len() == handle_len).then_some(handle)
-}
-
-async fn scan_sys_non_unique_handles<B: KvStore + Clone + 'static>(
-  backend: &B,
-  prefix: Vec<u8>,
-  read_ts: anydb_spi_type::Tso,
-  budget: TimeoutBudget,
-) -> RuntimeResult<Vec<Vec<u8>>> {
-  let Some(end) = prefix_end(&prefix) else {
-    return Ok(Vec::new());
-  };
-  let prefix_len = prefix.len();
-  let deadline = budget.effective_deadline_ms(Instant::now())?;
-  let pair_li = backend
-    .scan(
-      &KvKeyRange::forward(prefix, end, ROLE_SCAN_LIMIT),
-      Some(read_ts.get()),
-      deadline,
-    )
-    .await?;
-  let mut out = Vec::with_capacity(pair_li.len());
-  for pair in pair_li {
-    if let Some(handle) = extract_non_unique_handle(prefix_len, &pair.key) {
-      out.push(handle.to_vec());
-    }
-  }
-  Ok(out)
-}
-
 impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Resolves one principal identifier by login name without scanning unrelated roles.
   pub(crate) async fn resolve_role_id_by_name(
     &self,
     org_id: OrgId,
     name: &str,
-    budget: TimeoutBudget,
+    _budget: TimeoutBudget,
   ) -> RuntimeResult<Option<RoleId>> {
     {
       let cache = self.inval.org_cache.borrow();
@@ -125,26 +48,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     };
     let _interest = self.begin_org_load(org_id).await?;
     let observed = self.inval.org_cache.borrow().observe_sys(org_id);
-    let ukey = sys_unique_index_key(
-      tenant_id,
-      PrincipalRow::TABLE,
-      IndexId::new(1),
-      &[Datum::Uint8(tenant_id.get()), Datum::Text(name)],
-    )?;
-    let deadline = budget.effective_deadline_ms(Instant::now())?;
-    let handle_opt = self.store.sys_backend.get(&ukey, None, deadline).await?;
-    if let Some(handle) = handle_opt {
-      let pk = PrincipalRowKey::decode(&handle)
-        .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
-      let role_id = RoleId::new(pk.principal_id);
-      self
-        .inval
-        .org_cache
-        .borrow_mut()
-        .insert_role_id_if_fresh(org_id, name, role_id, observed);
-      return Ok(Some(role_id));
-    }
-    // Fallback for case-folded lookup when stored casing differs from login input.
     let rel: &KvRelEngine<B> = self.tenant_plane().rel();
     let txn = rel
       .begin(
@@ -155,6 +58,36 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       )
       .await
       .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let handle_li = match rel
+      .lookup_in_shard(
+        &txn,
+        PrincipalRow::TABLE,
+        &shard,
+        IndexId::new(1),
+        &[Datum::Uint8(tenant_id.get()), Datum::Text(name)],
+      )
+      .await
+    {
+      Ok(li) => li,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(RuntimeError::Config(Box::new(err.to_string())));
+      }
+    };
+    if let Some(handle) = handle_li.into_iter().next() {
+      let _ = txn.rollback().await;
+      let pk = PrincipalRowKey::decode(handle.as_slice())
+        .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+      let role_id = RoleId::new(pk.principal_id);
+      self
+        .inval
+        .org_cache
+        .borrow_mut()
+        .insert_role_id_if_fresh(org_id, name, role_id, observed);
+      return Ok(Some(role_id));
+    }
+    // Fallback for case-folded lookup when stored casing differs from login input.
     let principal_li = scan_tenant_table::<PrincipalRow, _>(&txn, tenant_id).await?;
     let _ = txn.rollback().await;
     let role_id_opt = principal_li
@@ -176,7 +109,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     &self,
     org_id: OrgId,
     role_id: RoleId,
-    budget: TimeoutBudget,
+    _budget: TimeoutBudget,
   ) -> RuntimeResult<Option<OrgSnapshot>> {
     let Some(tenant_id) = TenantId::new(org_id.get()) else {
       return Ok(None);
@@ -193,8 +126,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       )
       .await
       .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
-    let read_hlc = txn.start_ts();
-    let read_tso = anydb_cdc::hlc_to_tso(read_hlc.get()).unwrap_or(Tso::ZERO);
+    let read_tso = anydb_cdc::hlc_to_tso(txn.start_ts().get()).unwrap_or(Tso::ZERO);
     let dirty = self.inval.org_cache.borrow().is_tenant_meta_dirty(org_id);
     let org_meta = if !dirty && let Some(cached) = plane.cached_tenant(tenant_id) {
       Some(cached)
@@ -253,22 +185,26 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       return Ok(None);
     };
 
+    let shard = ShardKey::from_u64(tenant_id.get());
+
     // Load credentials for `role_id` via `idx_credential_principal_engine` (index 1).
-    let cred_prefix = sys_non_unique_index_prefix(
-      tenant_id,
-      CredentialRow::TABLE,
-      IndexId::new(1),
-      &[
-        Datum::Uint8(tenant_id.get()),
-        Datum::Uint8(role_id.get()),
-        Datum::Uint2(EngineId::PG.get()),
-      ],
-    )?;
+    let cred_handles = rel
+      .lookup_in_shard(
+        &txn,
+        CredentialRow::TABLE,
+        &shard,
+        IndexId::new(1),
+        &[
+          Datum::Uint8(tenant_id.get()),
+          Datum::Uint8(role_id.get()),
+          Datum::Uint2(EngineId::PG.get()),
+        ],
+      )
+      .await
+      .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
     let mut scram_verifier = None;
-    for handle in
-      scan_sys_non_unique_handles(&self.store.sys_backend, cred_prefix, read_hlc, budget).await?
-    {
-      let mut ckey = CredentialRowKey::decode(&handle)
+    for handle in cred_handles {
+      let mut ckey = CredentialRowKey::decode(handle.as_slice())
         .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
       ckey.tenant_id = tenant_id.get();
       if let Some(cred) = CredentialRow::get(&txn, &ckey)
@@ -289,17 +225,18 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     visited.insert(role_id);
     let mut role_member_li = Vec::new();
     while let Some(member_id) = queue.pop() {
-      let member_prefix = sys_non_unique_index_prefix(
-        tenant_id,
-        PrincipalMemberRow::TABLE,
-        IndexId::new(1),
-        &[Datum::Uint8(tenant_id.get()), Datum::Uint8(member_id.get())],
-      )?;
-      for handle in
-        scan_sys_non_unique_handles(&self.store.sys_backend, member_prefix, read_hlc, budget)
-          .await?
-      {
-        let mut mkey = PrincipalMemberRowKey::decode(&handle)
+      let member_handles = rel
+        .lookup_in_shard(
+          &txn,
+          PrincipalMemberRow::TABLE,
+          &shard,
+          IndexId::new(1),
+          &[Datum::Uint8(tenant_id.get()), Datum::Uint8(member_id.get())],
+        )
+        .await
+        .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+      for handle in member_handles {
+        let mut mkey = PrincipalMemberRowKey::decode(handle.as_slice())
           .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
         mkey.tenant_id = tenant_id.get();
         let granted_id = RoleId::new(mkey.role_id);
@@ -356,16 +293,18 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let mut dedicated_db_map: HashMap<u64, Vec<DatabaseId>> = HashMap::default();
     let mut grant_li = Vec::new();
     for pid in &ordered_id_li {
-      let grant_prefix = sys_non_unique_index_prefix(
-        tenant_id,
-        GrantRow::TABLE,
-        IndexId::new(1),
-        &[Datum::Uint8(tenant_id.get()), Datum::Uint8(pid.get())],
-      )?;
-      for handle in
-        scan_sys_non_unique_handles(&self.store.sys_backend, grant_prefix, read_hlc, budget).await?
-      {
-        let mut gkey = GrantRowKey::decode(&handle)
+      let grant_handles = rel
+        .lookup_in_shard(
+          &txn,
+          GrantRow::TABLE,
+          &shard,
+          IndexId::new(1),
+          &[Datum::Uint8(tenant_id.get()), Datum::Uint8(pid.get())],
+        )
+        .await
+        .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+      for handle in grant_handles {
+        let mut gkey = GrantRowKey::decode(handle.as_slice())
           .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
         gkey.tenant_id = tenant_id.get();
         if gkey.resource_id == 0 {

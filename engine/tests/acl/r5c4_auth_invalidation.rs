@@ -10,7 +10,7 @@ use anydb_cdc::{InvalidationKey, WatchPayload};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, PgOrgAuth, RuntimeInvalidation, auth::try_auth_lookup,
 };
-use anydb_spi_tenant::Error;
+use anydb_spi_tenant::TenantErr as Error;
 use hio::MockRuntime;
 use lookup::{exec, login_with};
 use support::SimEngine;

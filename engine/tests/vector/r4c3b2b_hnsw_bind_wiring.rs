@@ -16,11 +16,10 @@ use anydb_index::{
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_tuple::decode_i64;
 use hio::MockRuntime;
 use hnsw::{run_sql, scalar_text};
 use mapping::{index_spec, raw_delete_li, raw_put_li, relation_id};
-use ordkey::prefix_end;
+use ordkey::{decode_i64_arr, prefix_end};
 use worker::on_worker;
 
 use crate::{hnsw, mapping, support, worker};
@@ -302,7 +301,11 @@ fn matview_refresh_binds_the_staging_graph() -> TestResult {
         assert_eq!(*space, 0, "an allocated row id binds in the int space");
         // An integer forward row stores the bare comparable `i64` of the row
         // id, exactly the form `Handle::encode_handle` writes.
-        let value = decode_i64(raw).map_err(|err| err.to_string())?;
+        let raw_bytes: [u8; 8] = raw
+          .as_slice()
+          .try_into()
+          .map_err(|_| format!("invalid hnsw int handle len {}", raw.len()))?;
+        let value = decode_i64_arr(raw_bytes);
         assert_eq!(*node, value as u64);
         assert_eq!(hnsw_node_id(&Handle::Int(value)), *node);
       }

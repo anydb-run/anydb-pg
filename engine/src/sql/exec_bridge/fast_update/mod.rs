@@ -1,7 +1,7 @@
 //! Cached primary-key point update fast path.
 use core::{cell::Cell, time::Duration};
 
-use anydb_base::{AbortableBackoff, DatabaseId, Error as BaseError};
+use anydb_base::{AbortableBackoff, Error as BaseError};
 use anydb_catalog::SchemaFence;
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_spi_kv::{KeyVersion, KvErr, KvStore, WriteCond};
@@ -10,8 +10,6 @@ use anydb_store::{Error as StoreError, IsolationLevel, SqlTxnCfg};
 use anydb_tuple::RowKeyAad;
 use hio_ctrl::ExpBackoff;
 use hio_sync::AbortToken;
-
-use crate::engine::OrgId;
 
 mod autocommit;
 mod plan;
@@ -541,11 +539,6 @@ async fn begin_fast_txn<B: KvStore + Clone + 'static>(
   }
   .map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
-  ctx.engine.attach_txid_allocator(
-    &mut txn,
-    OrgId::new(ctx.auth.tenant_id.get()),
-    DatabaseId::new(ctx.auth.db_id.get()),
-  );
   txn.pin_autocommit_snapshot().map_err(store_error_diag)?;
   Ok(txn)
 }

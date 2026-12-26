@@ -360,11 +360,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         } else {
           self.apply_catalog_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
           self.evict_db_scope_at(org_id, db_id, ts);
-          self
-            .catalog
-            .txid_alloc_map
-            .borrow_mut()
-            .evict_db(org_id, db_id);
           self.catalog.stats_cache.evict_db(org_id, db_id);
           self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
           self.inval.idle_db.borrow_mut().remove(org_id, db_id);
@@ -619,7 +614,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     self.catalog.catalog_snap_cache.clear();
     self.catalog.sysview_snap_cache.clear();
     self.catalog.kv.clear_table_lock_empty();
-    self.catalog.txid_alloc_map.borrow_mut().prune_dead_weak();
     self.trim_auxiliary_maps();
     let _ = commit_ts;
     self.clear_auto_id();

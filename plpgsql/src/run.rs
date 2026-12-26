@@ -7,11 +7,12 @@
 
 use std::rc::Rc;
 
-use anydb_base::{Datum, OidMap, OwnedDatum, SqlArray, SqlArrayBuilder, SqlType, cold_pin};
+use anydb_base::{Datum, OidMap, OwnedDatum, SqlArray, SqlArrayBuilder, SqlType};
 use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_vm::{
   Error as VmError, RecordValue, RoutineHostSpi, RoutineOutput, RoutineVm, SqlState, VarValue,
 };
+use hio_exec::cold_pin;
 use hipstr::LocalHipStr;
 
 use crate::{

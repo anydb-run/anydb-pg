@@ -262,7 +262,7 @@ async fn lookup(
   role: &str,
   database: &str,
   org: &str,
-) -> Result<anydb_pg_proto::AuthLookup, anydb_spi_tenant::Error> {
+) -> Result<anydb_pg_proto::AuthLookup, anydb_spi_tenant::TenantErr> {
   let _ = (CancelRegistry::new(), CancelSecret::Mac([7; 4]));
   use anydb_spi_tenant::EngineAuthSpi;
   let abort = AbortSource::new();

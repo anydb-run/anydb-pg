@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anydb_base::{DatabaseId, DatabaseId as AnydbBaseDatabaseId, OrgId, now_ms};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
-use anydb_spi_tenant::{Error as SpiError, Result as SpiResult, TenantDestroySpi};
+use anydb_spi_tenant::{TenantDestroySpi, TenantErr as SpiError, TenantResult as SpiResult};
 use anydb_spi_type::{
   DatabaseId as AnydbSpiTypeDatabaseId, DeadlineMs, EngineId, SchemaId, TenantId,
 };

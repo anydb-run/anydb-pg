@@ -19,7 +19,6 @@ use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
 use anydb_rel_sys::{
   PrincipalRow, PrincipalRowKey, TenantChildRow, TenantChildRowKey, UsageRollupRow,
 };
-use anydb_spi_proto::ServerModule;
 use anydb_spi_rel::{
   PutMode, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, RowBytes, ShardKey,
 };

@@ -150,7 +150,6 @@ pub(crate) fn to_rel_table_meta(schema: &'static TableSchema) -> RelTableMeta {
     version: SchemaVer::new(1),
     handle: schema.handle.to_handle_layout(),
     shard_by: schema.shard_by.to_vec(),
-    colocation_group: None,
     column_li,
     index_li: schema
       .index_li

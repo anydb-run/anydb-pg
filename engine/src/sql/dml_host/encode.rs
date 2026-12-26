@@ -221,14 +221,22 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
         let mut dim_li = Vec::with_capacity(ndim);
         let mut lbound_li = Vec::with_capacity(ndim);
         for d in 0..ndim {
-          dim_li.push(arr_ref.dim_len(d).unwrap_or(0));
-          lbound_li.push(arr_ref.lbound(d).unwrap_or(1));
+          let dim_len = arr_ref
+            .dim_len(d)
+            .ok_or_else(|| internal("array dimension length missing"))?;
+          let lbound = arr_ref
+            .lbound(d)
+            .ok_or_else(|| internal("array lower bound missing"))?;
+          dim_li.push(dim_len);
+          lbound_li.push(lbound);
         }
         let elem_col = ColumnMeta::new(col.col_id, col.name.as_str(), target_elem);
         let len = arr_ref.len();
         let mut coerced_li = Vec::with_capacity(len);
         for idx in 0..len {
-          let item = arr_ref.get_owned(idx).unwrap_or(OwnedDatum::Null);
+          let item = arr_ref
+            .get_owned(idx)
+            .ok_or_else(|| internal("array element index out of bounds"))?;
           if item.is_null() {
             coerced_li.push(OwnedDatum::Null);
             continue;
@@ -486,7 +494,7 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
         "22P02",
         format!(
           "invalid input syntax for type {}: \"{}\"",
-          col.name.as_str(),
+          col.pg_type.name(),
           text.as_str()
         ),
       )),

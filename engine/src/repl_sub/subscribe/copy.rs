@@ -1,6 +1,6 @@
 //! Initial copy replay and slot snapshot re-alignment for subscription sessions.
 
-use anydb_base::cold_stack;
+use hio_exec::cold_stack;
 use log::warn;
 
 use super::*;

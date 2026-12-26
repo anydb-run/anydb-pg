@@ -2,8 +2,9 @@
 
 use core::mem::size_of;
 
-use anydb_base::{DatabaseId, cold_pin, cold_stack};
+use anydb_base::DatabaseId;
 use anydb_plan::PlanNode;
+use hio_exec::{cold_pin, cold_stack};
 
 use super::{spi::is_set_constraints_sql, *};
 use crate::engine::{OrgId, RoleId};

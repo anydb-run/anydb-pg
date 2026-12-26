@@ -4,8 +4,8 @@ use core::str::from_utf8;
 
 use anydb_pg_proto::{SCRAM_DEFAULT_ITERATION, ServerSecret, random_salt};
 use anydb_spi_tenant::{
-  CredentialMode, CredentialPayload, EngineAdapterSpi, Error, ProvisionReq, ProvisionRes, Result,
-  RetireReq,
+  CredentialMode, CredentialPayload, EngineAdapterSpi, ProvisionReq, ProvisionRes, RetireReq,
+  TenantErr as Error, TenantResult as Result,
 };
 use anydb_spi_type::EngineId;
 

@@ -14,7 +14,7 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, QueryOutcome, auth::try_auth_lookup,
 };
-use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, TenantErr as Error};
 use anydb_spi_type::EngineId;
 use auth::login;
 use hio::MockRuntime;

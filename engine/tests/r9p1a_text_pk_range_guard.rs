@@ -14,10 +14,10 @@ use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lo
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use anydb_store::row_prefix;
-use anydb_tuple::{BYTEA_TAG, encode_memcmp};
+use anydb_tuple::BYTEA_TAG;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use ordkey::prefix_end;
+use ordkey::{encode_bytes, prefix_end};
 use probe_store::{ProbeMetric, ProbeStore};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -47,7 +47,7 @@ struct Fixture {
 fn text_handle(text: &str) -> Vec<u8> {
   let mut out = Vec::new();
   out.push(BYTEA_TAG);
-  encode_memcmp(text.as_bytes(), &mut out);
+  encode_bytes(text.as_bytes(), &mut out);
   out
 }
 

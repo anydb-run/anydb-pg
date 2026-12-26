@@ -9,7 +9,7 @@ use anydb_pg_engine::{
   AnyDbConfig,
   auth::{try_auth_lookup, try_session_identity},
 };
-use anydb_spi_tenant::Error as TenantErr;
+use anydb_spi_tenant::TenantErr;
 use hio::MockRuntime;
 
 #[path = "support/mod.rs"]

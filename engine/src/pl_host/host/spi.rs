@@ -1,6 +1,6 @@
 //! `RoutineHostSpi` implementation and SET CONSTRAINTS detection.
 
-use anydb_base::cold_stack;
+use hio_exec::cold_stack;
 
 use super::*;
 

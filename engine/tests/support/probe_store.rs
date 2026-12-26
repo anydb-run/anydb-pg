@@ -202,8 +202,8 @@ impl ProbeMetric {
           .set(self.lock_get_cnt.get().saturating_add(1));
       }
       if !anydb_catalog::is_system_key(key)
-        && key.starts_with(b"t")
-        && !key.windows(2).any(|w| w == b"_i")
+        && key.first() == Some(&anydb_tuple::TABLE_PREFIX)
+        && key.get(1 + anydb_tuple::ID_LEN).copied() != Some(anydb_tuple::INDEX_TAG)
       {
         self
           .base_get_key_cnt
@@ -249,7 +249,9 @@ impl ProbeMetric {
       self
         .user_scan_req_cnt
         .set(self.user_scan_req_cnt.get().saturating_add(1));
-      if range.start.windows(2).any(|w| w == b"_i") {
+      if range.start.first() == Some(&anydb_tuple::TABLE_PREFIX)
+        && range.start.get(1 + anydb_tuple::ID_LEN).copied() == Some(anydb_tuple::INDEX_TAG)
+      {
         self
           .index_scan_cnt
           .set(self.index_scan_cnt.get().saturating_add(1));

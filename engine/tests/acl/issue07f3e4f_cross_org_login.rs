@@ -13,7 +13,7 @@ use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, EngineCtx, PgOrgAuth, engine:
 use anydb_pg_proto::{
   AuthLookup, ClientExchange, SCRAM_DEFAULT_ITERATION, ScramError, ServerExchange, ServerSecret,
 };
-use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, Error};
+use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, TenantErr as Error};
 use anydb_spi_type::EngineId;
 use anydb_tenant::CAP_TENANT_ADMIN;
 use hio::MockRuntime;
@@ -41,7 +41,7 @@ struct LoginFixture {
 async fn resolve(
   auth: &PgOrgAuth<ScopedMemKvStore>,
   req: &EngineLoginReq<'_>,
-) -> Result<AuthLookup, anydb_spi_tenant::Error> {
+) -> Result<AuthLookup, anydb_spi_tenant::TenantErr> {
   let abort = AbortSource::new();
   let token = abort.token();
   auth.resolve_auth(req, None, &token).await

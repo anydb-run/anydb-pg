@@ -531,7 +531,7 @@ async fn clone_table_policy_li<B: KvStore + Clone + 'static>(
 
 async fn copy_table_rows<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
-  scope: CloneScope,
+  _scope: CloneScope,
   src_meta: &TableMeta,
   dst_meta: &TableMeta,
   budget: TimeoutBudget,
@@ -541,7 +541,7 @@ async fn copy_table_rows<B: KvStore + Clone + 'static>(
   let dst_store = TableStore::new(dst_meta.clone(), handle_col(dst_meta))
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let projection = src_store.full_projection();
-  let mut read_txn = open_ephemeral_txn(engine, scope.org_id, scope.src_db_id, budget).await?;
+  let mut read_txn = open_ephemeral_txn(engine, budget).await?;
   let mut cursor = TablePageCursor::new();
   let mut row_buf = Vec::with_capacity(projection.len());
   while let Some(page) = cursor
@@ -551,7 +551,7 @@ async fn copy_table_rows<B: KvStore + Clone + 'static>(
     if page.is_empty() {
       continue;
     }
-    let mut write_txn = open_ephemeral_txn(engine, scope.org_id, scope.dst_db_id, budget).await?;
+    let mut write_txn = open_ephemeral_txn(engine, budget).await?;
     write_txn
       .ensure_write_xid()
       .await
@@ -578,15 +578,12 @@ async fn copy_table_rows<B: KvStore + Clone + 'static>(
 
 async fn open_ephemeral_txn<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
-  org_id: OrgId,
-  db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<SqlTxn<B>> {
   let mut txn = SqlTxn::begin(engine.backend.clone(), SqlTxnCfg::new().with_budget(budget))
     .await
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   engine.attach_schema_validator(&mut txn);
-  engine.attach_txid_allocator(&mut txn, org_id, db_id);
   Ok(txn)
 }
 

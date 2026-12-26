@@ -2,6 +2,7 @@
 //! strict `StreamAbort` xid ownership, and explicit invalid `start_lsn` errors.
 
 use anydb_base::{ColId, OwnedDatum};
+use anydb_cdc::{CdcOrigin, OwnedMutation};
 use anydb_pg_proto::{
   PgOutputColumn, PgOutputMsg, PgOutputVersion, ReplMsg, ReplStreamSpi, TupleData, TupleValue,
 };
@@ -9,7 +10,6 @@ use anydb_pg_repl::{
   ChangeBatch, Error, InboundRelation, InboundRow, InboundSink, InboundState, LsnTsoCodec,
   PgReplSink, PgReplStream, Result, RowChange, RowOp, StreamingMode,
 };
-use anydb_spi_sql::{CdcOrigin, ChangeOp};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -515,9 +515,8 @@ fn invalid_nonzero_start_lsn_returns_error_instead_of_replaying_from_zero() {
     event_li: vec![cdc_event(
       50,
       10,
-      ChangeOp::Put,
+      OwnedMutation::Put(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       key.clone(),
-      Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       None,
     )],
     meta_li: Vec::new(),

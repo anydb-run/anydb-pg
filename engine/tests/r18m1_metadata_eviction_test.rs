@@ -1,13 +1,10 @@
-//! Tests for r18m1/r17p9: idle-DB LRU eviction, bounded `txid_alloc_map`
-//! strong+weak lifecycle, remote invalidation fencing, and auxiliary map caps.
+//! Tests for r18m1/r17p9: idle-DB LRU eviction and auxiliary map caps.
 
 use std::error;
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
-use anydb_cdc::InvalidationKey;
+use anydb_base::{DatabaseId, OrgId};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EngineCtx, RuntimeInvalidation};
-use hio::MockRuntime;
+use anydb_pg_engine::{AnyDbConfig, EngineCtx};
 
 mod support;
 
@@ -23,10 +20,6 @@ fn make_engine() -> Result<EngineCtx<ScopedMemKvStore>, Box<dyn error::Error>> {
     keyspace,
     cfg.as_inner(),
   )?)
-}
-
-fn test_budget() -> TimeoutBudget {
-  TimeoutBudget::empty()
 }
 
 #[test]
@@ -56,70 +49,4 @@ fn idle_db_lru_evicts_cold_dbs_and_respects_pins() -> TestResult {
   engine.trim_auxiliary_maps();
   assert_eq!(engine.metadata_cache_stats().usage_committed_len, 0);
   Ok(())
-}
-
-#[test]
-fn txid_alloc_map_bounded_weak_reclaim_and_drop_invalidation() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(Box::pin(async {
-    let engine = make_engine()?;
-    let org = OrgId::new(1);
-    let hot_db = DatabaseId::new(10);
-    let budget = test_budget();
-
-    // Hold one live transaction on hot_db so its Rc<TxIdAllocator> stays alive.
-    let held_txn = engine
-      .begin_aux_txn_for_db(org, hot_db, budget, None)
-      .await?;
-
-    // Touch 1,100 cold databases; strong LRU stays <= 1,024 while hot_db
-    // demotes to weak because held_txn still owns a strong reference.
-    for id in 100..1_200_u64 {
-      let txn = engine
-        .begin_aux_txn_for_db(org, DatabaseId::new(id), budget, None)
-        .await?;
-      drop(txn);
-    }
-    let stats = engine.metadata_cache_stats();
-    assert!(stats.txid_strong_len <= 1_024);
-    assert!(stats.txid_weak_len >= 1);
-
-    // Drop the held txn and run a full invalidation to prune dead weak refs.
-    drop(held_txn);
-    engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::All,
-      Tso::new(10),
-    ));
-    assert_eq!(engine.metadata_cache_stats().txid_weak_len, 0);
-
-    // Remote DatabaseDropped evicts the allocator entry immediately.
-    let drop_db = DatabaseId::new(20);
-    let txn = engine
-      .begin_aux_txn_for_db(org, drop_db, budget, None)
-      .await?;
-    drop(txn);
-    engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::DatabaseDropped {
-        org_id: org,
-        db_id: drop_db,
-      },
-      Tso::new(50),
-    ));
-
-    // A stale DatabaseDropped (lower TSO) must not falsely evict a recreated DB.
-    let txn_recreated = engine
-      .begin_aux_txn_for_db(org, drop_db, budget, None)
-      .await?;
-    let strong_before = engine.metadata_cache_stats().txid_strong_len;
-    engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::DatabaseDropped {
-        org_id: org,
-        db_id: drop_db,
-      },
-      Tso::new(40),
-    ));
-    assert_eq!(engine.metadata_cache_stats().txid_strong_len, strong_before);
-    drop(txn_recreated);
-    Ok(())
-  }))
 }

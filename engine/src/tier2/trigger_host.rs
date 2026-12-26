@@ -1,8 +1,8 @@
 //! Trigger host adapter and row bridge helpers.
 
-use anydb_base::cold_pin;
 use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{EngineId, TenantId};
+use hio_exec::cold_pin;
 
 use super::*;
 

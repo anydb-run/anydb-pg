@@ -5,6 +5,12 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anydb_autoid::AutoIdCfg;
 use anydb_base::TimeoutCeiling;
+pub use anydb_store::{
+  DEFAULT_RESOURCE_GROUP_EXTERNAL, DEFAULT_RESOURCE_GROUP_INTERNAL,
+  DEFAULT_RESOURCE_GROUP_INTERNAL_BG, DEFAULT_RESOURCE_GROUP_OLAP_BATCH,
+  DEFAULT_RESOURCE_GROUP_OLTP_HIGH, DEFAULT_RESOURCE_GROUP_THROTTLED, ResourceGroupPolicy,
+  TrafficClass,
+};
 use hio_conn::TlsMode;
 
 use crate::{
@@ -24,20 +30,6 @@ pub const DEFAULT_PAGING_MAX: usize = 1024;
 pub const DEFAULT_USAGE_FLUSH_MS: u64 = 120_000;
 /// Hourly usage buckets kept online.
 pub const DEFAULT_USAGE_HOURLY_RETENTION_DAY: u32 = 90;
-/// Default resource group of user traffic.
-pub const DEFAULT_RESOURCE_GROUP_EXTERNAL: &str = "anydb_external";
-/// Default resource group of internal maintenance traffic.
-pub const DEFAULT_RESOURCE_GROUP_INTERNAL: &str = "anydb_internal";
-/// Default resource group of priority OLTP traffic.
-pub const DEFAULT_RESOURCE_GROUP_OLTP_HIGH: &str = "anydb_oltp_high";
-/// Default resource group of large scans, aggregation and bulk loads.
-pub const DEFAULT_RESOURCE_GROUP_OLAP_BATCH: &str = "anydb_olap_batch";
-/// Default resource group of throttled noisy-tenant traffic.
-pub const DEFAULT_RESOURCE_GROUP_THROTTLED: &str = "anydb_throttled";
-/// Default resource group of background DDL, GC and backfill work.
-pub const DEFAULT_RESOURCE_GROUP_INTERNAL_BG: &str = "anydb_internal_bg";
-/// Reserved resource group name.
-const RESERVED_RESOURCE_GROUP: &str = "default";
 
 /// Retry and reconnect backoff policy shared by runtime loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,163 +58,6 @@ impl Default for RetryCfg {
 
 /// Alias preserving the backoff configuration name.
 pub type BackoffCfg = RetryCfg;
-
-/// Traffic class used to select one configured QoS resource group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TrafficClass {
-  /// User-facing protocol traffic of authenticated tenants.
-  External,
-  /// Internal background work such as GC, sync and maintenance.
-  Internal,
-  /// Interactive priority OLTP work.
-  OltpHigh,
-  /// Standard OLTP work.
-  OltpStd,
-  /// Large scans, aggregation and bulk loads.
-  OlapBatch,
-  /// Throttled noisy-tenant work.
-  Throttled,
-  /// Internal metadata maintenance.
-  InternalMeta,
-  /// Internal DDL, GC and backfill work.
-  InternalBg,
-}
-
-/// Validated fixed bounded pool of dedicated QoS resource groups.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResourceGroupPolicy {
-  external: String,
-  oltp_high: String,
-  olap_batch: String,
-  throttled: String,
-  internal: String,
-  internal_bg: String,
-}
-
-impl ResourceGroupPolicy {
-  /// Validates and normalizes the pair of configured resource groups.
-  pub fn new(external: &str, internal: &str) -> Result<Self> {
-    Self::from_fields(
-      external,
-      DEFAULT_RESOURCE_GROUP_OLTP_HIGH,
-      DEFAULT_RESOURCE_GROUP_OLAP_BATCH,
-      DEFAULT_RESOURCE_GROUP_THROTTLED,
-      internal,
-      DEFAULT_RESOURCE_GROUP_INTERNAL_BG,
-    )
-  }
-
-  /// Validates the six bounded resource groups of the layered policy.
-  pub fn from_fields(
-    external: &str,
-    oltp_high: &str,
-    olap_batch: &str,
-    throttled: &str,
-    internal: &str,
-    internal_bg: &str,
-  ) -> Result<Self> {
-    let field_li = [
-      ("resource_group_external", external),
-      ("resource_group_oltp_high", oltp_high),
-      ("resource_group_olap_batch", olap_batch),
-      ("resource_group_throttled", throttled),
-      ("resource_group_internal", internal),
-      ("resource_group_internal_bg", internal_bg),
-    ];
-    let mut name_li = [""; 6];
-    for (idx, (field, name)) in field_li.iter().enumerate() {
-      let name = check_resource_group(field, name)?;
-      if let Some(prev) = name_li[..idx].iter().find(|prev| **prev == name) {
-        return Err(Error::config(format!(
-          "{field} conflicts with `{prev}`; every resource group must be distinct"
-        )));
-      }
-      name_li[idx] = name;
-    }
-    Ok(Self {
-      external: name_li[0].to_owned(),
-      oltp_high: name_li[1].to_owned(),
-      olap_batch: name_li[2].to_owned(),
-      throttled: name_li[3].to_owned(),
-      internal: name_li[4].to_owned(),
-      internal_bg: name_li[5].to_owned(),
-    })
-  }
-
-  /// Resource group of user traffic.
-  #[inline]
-  pub fn external(&self) -> &str {
-    &self.external
-  }
-
-  /// Resource group of internal background traffic.
-  #[inline]
-  pub fn internal(&self) -> &str {
-    &self.internal
-  }
-
-  /// Resource group of priority OLTP traffic.
-  #[inline]
-  pub fn oltp_high(&self) -> &str {
-    &self.oltp_high
-  }
-
-  /// Resource group of standard OLTP traffic.
-  #[inline]
-  pub fn oltp_std(&self) -> &str {
-    &self.external
-  }
-
-  /// Resource group of large scans, aggregation and bulk loads.
-  #[inline]
-  pub fn olap_batch(&self) -> &str {
-    &self.olap_batch
-  }
-
-  /// Resource group of throttled noisy-tenant traffic.
-  #[inline]
-  pub fn throttled(&self) -> &str {
-    &self.throttled
-  }
-
-  /// Resource group of internal metadata traffic.
-  #[inline]
-  pub fn internal_meta(&self) -> &str {
-    &self.internal
-  }
-
-  /// Resource group of internal DDL, GC and backfill work.
-  #[inline]
-  pub fn internal_bg(&self) -> &str {
-    &self.internal_bg
-  }
-
-  /// Resolves `class` to its configured TiKV resource group name.
-  #[inline]
-  pub fn group_for(&self, class: TrafficClass) -> &str {
-    match class {
-      TrafficClass::External | TrafficClass::OltpStd => self.oltp_std(),
-      TrafficClass::OltpHigh => self.oltp_high(),
-      TrafficClass::OlapBatch => self.olap_batch(),
-      TrafficClass::Throttled => self.throttled(),
-      TrafficClass::Internal | TrafficClass::InternalMeta => self.internal_meta(),
-      TrafficClass::InternalBg => self.internal_bg(),
-    }
-  }
-}
-
-fn check_resource_group<'a>(field: &str, name: &'a str) -> Result<&'a str> {
-  let trimmed = name.trim();
-  if trimmed.is_empty() {
-    return Err(Error::config(format!("{field} must not be empty")));
-  }
-  if trimmed.eq_ignore_ascii_case(RESERVED_RESOURCE_GROUP) {
-    return Err(Error::config(format!(
-      "{field} must not select the reserved `{RESERVED_RESOURCE_GROUP}` group"
-    )));
-  }
-  Ok(trimmed)
-}
 
 /// Complete embedded PostgreSQL engine configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,6 +219,7 @@ impl AnyDbConfig {
       &self.resource_group_internal,
       &self.resource_group_internal_bg,
     )
+    .map_err(Error::config)
   }
 
   /// Keyspace prefix shared by every engine.

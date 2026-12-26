@@ -17,13 +17,12 @@ use anydb_catalog::{
   CATALOG_SCAN_PAGE_ROW_MAX, Catalog, MetaKind, MetaObject, MetaStream, TableMeta, is_cas_conflict,
   parse_meta_object_key, parse_obj_key, repl_slot_prefix, scan_range_page,
 };
-use anydb_cdc::{CdcChange, PipelineCfg};
+use anydb_cdc::{CdcChange, OwnedMutation, PipelineCfg};
 use anydb_ddl::SafePointSet;
 use anydb_pg_repl::{
   ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState, parse_event_key,
 };
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_sql::ChangeOp;
 use anydb_spi_type::{EngineId, KeyspaceCodec};
 use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::{Either, select};
@@ -334,13 +333,13 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedReplBackend<
     if org != self.org_id || db != self.db_id {
       return;
     }
-    match event.op() {
-      ChangeOp::Delete => {
+    match &event.change {
+      OwnedMutation::Delete => {
         if let Ok(pg_oid) = u32::try_from(object_id) {
           self.pub_state.borrow_mut().remove_pub(pg_oid);
         }
       }
-      ChangeOp::Put => {
+      OwnedMutation::Put(_) => {
         if let Ok(obj) = MetaObject::decode(value)
           && let Ok(entry) = decode_publication_entry(&obj)
         {

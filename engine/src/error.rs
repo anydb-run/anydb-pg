@@ -37,9 +37,6 @@ pub enum Error {
   /// Static relational SPI failure.
   #[error(transparent)]
   Rel(Box<anydb_spi_rel::RelErr>),
-  /// Protocol-neutral SQL SPI failure.
-  #[error(transparent)]
-  Sql(Box<anydb_spi_sql::SqlErr>),
   /// Invalid configuration value.
   #[error("configuration: {0}")]
   Config(Box<String>),
@@ -77,7 +74,6 @@ boxed_from!(AutoId, anydb_autoid::AutoIdErr);
 boxed_from!(Usage, anydb_usage::Error);
 boxed_from!(Tenant, anydb_tenant::Error);
 boxed_from!(Rel, anydb_spi_rel::RelErr);
-boxed_from!(Sql, anydb_spi_sql::SqlErr);
 boxed_from!(Mesh, hio_mesh::MeshError);
 
 impl From<anydb_base::Error> for Error {

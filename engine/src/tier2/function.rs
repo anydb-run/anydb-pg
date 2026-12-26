@@ -1,7 +1,7 @@
 //! PL/pgSQL and SQL routine registry.
 
-use anydb_base::cold_pin;
 use anydb_spi_kv::KvStore;
+use hio_exec::cold_pin;
 
 use super::*;
 

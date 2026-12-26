@@ -122,7 +122,7 @@ impl From<Error> for PgDiag {
   }
 }
 
-impl From<Error> for anydb_spi_sql::SqlErr {
+impl From<Error> for anydb_cdc::Error {
   fn from(err: Error) -> Self {
     Self::ReplFail(err.to_string().into())
   }

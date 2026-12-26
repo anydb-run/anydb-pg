@@ -22,11 +22,11 @@ use anydb_pg_err::{
 use anydb_pg_proto::{AuthLookup, pg_error};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{
-  ConnLease, EngineAuthSpi, EngineLoginReq, Error as TenantErr, LeasePlaneHost,
-  Result as TenantResult, SessionIdentity, TenantGate,
+  AuthSession, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, LeasePlaneHost, SessionIdentity,
+  TenantErr, TenantGate, TenantResult,
 };
 use anydb_spi_type::{
-  DatabaseId as AnydbSpiTypeDatabaseId, DeadlineMs, EngineId, PrincipalId, TenantId,
+  DatabaseId as AnydbSpiTypeDatabaseId, DeadlineMs, EngineId, PrincipalId, ResourceId, TenantId,
 };
 use anydb_tenant::{EngineAuthLookup, Error, PrincipalRecord, TenantMeta, TenantPlane};
 use hio_sync::AbortToken;
@@ -301,6 +301,10 @@ fn deadline_to_budget(deadline: Option<DeadlineMs>) -> TimeoutBudget {
 impl<B: KvStore + Clone + 'static> EngineAuthSpi for PgOrgAuth<B> {
   type Lookup = AuthLookup;
 
+  fn check_gate(&self, tenant_id: TenantId) -> TenantGate {
+    self.plane.check_gate(tenant_id)
+  }
+
   async fn resolve_auth(
     &self,
     req: &EngineLoginReq<'_>,
@@ -494,6 +498,20 @@ impl<B: KvStore + Clone + 'static> EngineAuthSpi for PgOrgAuth<B> {
       db_cap: database.max_conn,
       role_cap,
     })
+  }
+
+  async fn authorize(
+    &self,
+    session: &AuthSession,
+    resource_id: ResourceId,
+    cap: CapMask,
+    deadline: Option<DeadlineMs>,
+    abort: &AbortToken,
+  ) -> TenantResult<bool> {
+    self
+      .plane
+      .authorize(session, resource_id, cap, deadline, abort)
+      .await
   }
 
   async fn acquire_conn_lease(

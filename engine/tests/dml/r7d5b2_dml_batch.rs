@@ -11,7 +11,7 @@ use anydb_pg_engine::{
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use probe_store::{ProbeMetric, ProbeStore};
-use simple::exec;
+use simple::{exec, try_exec};
 use stack::on_test_stack;
 use support::resolve_keyspace;
 
@@ -118,6 +118,34 @@ fn large_update_and_delete_stream_under_tight_work_mem() -> TestResult {
     );
     let left_cnt = exec(&mut session, "SELECT count(*) FROM batch_t").await?;
     assert_eq!(cell_text(&left_cnt, 0, 0), "0");
+    Ok(())
+  })
+}
+
+#[test]
+fn df1_38_invalid_scalar_text_reports_type_name_not_column_name() -> TestResult {
+  run_on_stack(|| async {
+    let (_, mut session) = open_session(256 * 1024, "df1_38_diag").await?;
+    exec(&mut session, "CREATE TABLE df1_38_t (user_token uuid)").await?;
+    let Err(diag) = try_exec(
+      &mut session,
+      "INSERT INTO df1_38_t (user_token) VALUES ('abc')",
+    )
+    .await
+    else {
+      return Err("expected 22P02 diagnostic for invalid uuid literal".into());
+    };
+    assert_eq!(diag.sqlstate, "22P02");
+    assert!(
+      diag.message.contains("invalid input syntax for type uuid"),
+      "unexpected diagnostic message: {}",
+      diag.message
+    );
+    assert!(
+      !diag.message.contains("user_token"),
+      "diagnostic must name type rather than column: {}",
+      diag.message
+    );
     Ok(())
   })
 }

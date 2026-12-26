@@ -9,7 +9,6 @@ use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, auth::try_auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
-use anydb_spi_proto::ServerModule;
 use anydb_spi_tenant::CapMask;
 use anydb_spi_type::EngineId;
 use hio::MockRuntime;

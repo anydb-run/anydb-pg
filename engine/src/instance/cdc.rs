@@ -10,19 +10,17 @@ mod tenant;
 
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_catalog::{
-  CatalogInvalidation, SYS_AUTOID, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_STATS,
-  decode_table_lock_guard_mask, parse_table_lock_guard_key, parse_table_lock_holder_key,
-  table_boundary, table_id_of,
+  CatalogInvalidation, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_STATS, decode_table_lock_guard_mask,
+  parse_table_lock_guard_key, parse_table_lock_holder_key, table_boundary, table_id_of,
 };
 use anydb_cdc::{
-  CdcChange, CdcChangeBatch, DEFAULT_PENDING_CAP, InvalidationKey, PipelineCfg, WatchRouter,
+  CdcChange, CdcChangeBatch, DEFAULT_PENDING_CAP, InvalidationKey, OwnedMutation, WatchRouter,
 };
 use anydb_rel_sys::PrincipalRow;
 use anydb_spi_kv::{CdcEvent, CdcOp, KvStore};
 use anydb_spi_rel::{RelRow, SpiRowCodec, StaticTable};
-use anydb_spi_sql::ChangeOp;
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{KeyspaceSlot, RowCodec, RowScratch};
+use anydb_spi_type::{RowCodec, RowScratch};
 use hio::{Either, rt::PlatWake, select, yield_now};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_sync::Notify;
@@ -32,7 +30,10 @@ use tenant::{TENANT_CDC_RETRY_CAP, TenantCdcState};
 use super::AnyDbInstance;
 use crate::{
   Error, Result,
-  cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed, sys_meta_cfg},
+  cdc_feed::{
+    CdcFeedSpi, CdcOpen, RuntimeCdcFeed, append_global_name_route_ranges, sys_control_cfg,
+    sys_meta_cfg,
+  },
   engine::{EngineCtx, RuntimeInvalidation},
 };
 
@@ -172,7 +173,7 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
       );
     let single_keyspace = engine.store.sys_keyspace.id() == engine.store.keyspace.id();
     if single_keyspace {
-      pg_cfg = pg_cfg.with_key_range(b"s".to_vec(), b"u".to_vec());
+      pg_cfg = append_global_name_route_ranges(pg_cfg);
     }
     let pg = S::open_with_wake(
       &engine.backend,
@@ -183,14 +184,7 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
     let sys = if single_keyspace {
       None
     } else {
-      let mut cfg = PipelineCfg::for_slot(KeyspaceSlot::Sys, sys_ts)
-        .with_key_range(b"s".to_vec(), b"u".to_vec())
-        .with_key_range(
-          table_boundary(SYS_AUTOID),
-          table_boundary(SYS_AUTOID.saturating_add(1)),
-        );
-      cfg.filter_loop = false;
-      cfg.old_value = false;
+      let cfg = sys_control_cfg(sys_ts);
       Some(S::open_with_wake(
         &engine.store.sys_backend,
         &engine.store.sys_keyspace,
@@ -234,28 +228,6 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> AnyDbInstance<B, 
   pub fn tenant_cdc_retry_len(&self) -> (usize, usize) {
     let st = self.cdc.tenant_cdc.queue.borrow();
     (st.retry_li.len(), st.retry_set.len())
-  }
-
-  /// Observes `(retry_events, distinct_tenants, retry_ts, in_flight)` for tests.
-  #[doc(hidden)]
-  pub fn tenant_cdc_retry_observer(&self) -> impl Fn() -> (usize, usize, u64, bool) + 'static {
-    let queue = Rc::clone(&self.cdc.tenant_cdc.queue);
-    move || {
-      let st = queue.borrow();
-      (
-        st.retry_li.len(),
-        st.retry_set.len(),
-        st.retry_ts.get(),
-        st.in_flight,
-      )
-    }
-  }
-
-  /// Injects a retry batch directly into the tenant CDC buffer for concurrency tests.
-  #[doc(hidden)]
-  pub fn tenant_cdc_retry_injector(&self) -> impl Fn(u64, Vec<CdcEvent>, bool) -> bool + 'static {
-    let queue = Rc::clone(&self.cdc.tenant_cdc.queue);
-    move |ts, ev_li, set_gap| queue.borrow_mut().push_retry(Tso::new(ts), ev_li, set_gap)
   }
 
   /// Marks every catalog cache dirty and restarts the feed after a poll failure.
@@ -491,9 +463,9 @@ pub(crate) fn apply_admin_change_li<B: KvStore + Clone + 'static>(
             commit_ts: anydb_cdc::tso_to_hlc(change.commit_ts),
             seq: u32::try_from(seq).unwrap_or(u32::MAX),
             txn_source: 0,
-            op: match change.op() {
-              ChangeOp::Put => CdcOp::Put,
-              ChangeOp::Delete => CdcOp::Delete,
+            op: match &change.change {
+              OwnedMutation::Put(_) => CdcOp::Put,
+              OwnedMutation::Delete => CdcOp::Delete,
             },
             key: change.key.clone(),
             val: None,

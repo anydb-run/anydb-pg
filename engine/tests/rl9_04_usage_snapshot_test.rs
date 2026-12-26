@@ -14,7 +14,6 @@ use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, auth::t
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_rel_sys::{PrincipalRow, TenantChildRow, UsageRollupRow};
 use anydb_spi_kv::KvStore;
-use anydb_spi_proto::ServerModule;
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, SchemaId as SpiSchemaId, TenantId};
 use anydb_usage::{

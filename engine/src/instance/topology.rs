@@ -1,43 +1,29 @@
 //! Pinned `N + 1` topology: one Infra core plus the SQL worker cores.
 
 use core::{
-  future::{Future, Ready, pending},
+  future::{Future, Ready},
   num::NonZeroU16,
   result::Result as CoreResult,
   time::Duration,
 };
 use std::{env, rc::Rc, time::Instant};
 
-use anydb_base::{TimeoutBudget, Tso};
+use anydb_base::TimeoutBudget;
 use anydb_catalog::CatalogInvalidation;
-use anydb_cdc::{ChangeWatcher, InvalidationKey, WatchWorker};
-use anydb_ddl::{GcAdvance, GcRun};
+use anydb_cdc::WatchWorker;
 use anydb_exec::parallel::ParallelEndpoint;
-use anydb_plugin_core::PluginSet;
 use anydb_spi_kv::KvStore;
-use anydb_spi_type::EngineId;
-use anydb_usage::{HOUR_MS, UsageReceiver, UsageSender, channel_pair};
 use hio::{
   CoreCtx, Either, RuntimeBuilder,
   net::NetBufPoolCfg,
-  rt::{
-    CoreIoCtxCfg, PlatTopo, PlatWake, run_each_resolved, run_each_unpinned_with, tuning::CoreState,
-  },
-  select, spawn_local,
-  topo::{CpuInfo, Placement, Topology, pin_verify, probe},
+  rt::{CoreIoCtxCfg, PlatTopo, run_each_resolved, run_each_unpinned_with},
+  select,
+  topo::{CpuInfo, Placement, Topology, probe},
 };
-use hio_chan::{
-  AsyncRx, AsyncTx, CloseHandle, MAsyncRx, MAsyncTx, Mux, RecvErr, TryRecvErr, mpmc, mpsc,
-  oneshot::OneshotTx, spsc,
-};
-use hio_exec::{sleep, timeout};
-use hio_sync::AbortSource;
+use hio_chan::{AsyncRx, MAsyncRx, RecvErr, mpmc, spsc};
 use hio_trait::PollMode;
 
-use super::{
-  CoreBoot, CoreRole, GC_ADVANCE_TTL_SEC, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS,
-  TopologyRuntime, builder, cdc, infra_rpc_budget,
-};
+use super::{CoreBoot, TopologyRuntime};
 mod coordinator;
 mod core_loop;
 mod usage_batch;
@@ -46,19 +32,13 @@ pub use coordinator::{
   CoreReport, CoreReportRx, CoreReportTx, NodeCoordinator, NodeWatermarkSummary,
   SnapshotPublishAck, SummaryRx, SummaryTx,
 };
-use core_loop::{
-  infra_core, merge_core_outcome, pick_root_failure, sql_core, wait_infra_usage_flushed,
-};
-use usage_batch::{UsageBatchMuxRx, handoff_one, spsc_batch_mux_slots, spsc_mux_slots};
+use core_loop::{CoreRunCtx, TopologyBus, pick_root_failure, run_core_task};
 
 use crate::{
   AnyDbConfig, Error, Result,
-  cdc_feed::{CdcFeedSpi, CdcOpen, advance_gc, coalesce_batch_invalidation_li},
-  cluster::{
-    NODE_LEASE_TTL_MS, NodeSignalRx, NodeSignalTx, dispatch_infra_signal_li, signal_fanout_pair,
-  },
-  engine::{EngineCtx, LOCAL_USAGE_BATCH_RING_CAP, LocalUsageTx, RuntimeInvalidation},
-  sql::{pinned, util::unix_now_ms},
+  cdc_feed::{CdcFeedSpi, CdcOpen},
+  cluster::NodeSignalRx,
+  engine::{EngineCtx, RuntimeInvalidation},
 };
 
 /// Ring depth of the cross-core invalidation rings.
@@ -67,12 +47,8 @@ pub(crate) const MESH_RING_CAP: usize = 2048;
 pub(crate) const CONTROL_RING_CAP: usize = 256;
 /// Depth of the worker usage flush queue.
 pub(crate) const USAGE_RING_CAP: usize = 65_536;
-/// Depth of the worker-to-Infra watermark/snapshot report ring.
-pub(crate) const CORE_REPORT_CAP: usize = 256;
-/// Depth of each Infra-to-worker watermark summary ring.
-pub(crate) const WATERMARK_SUMMARY_CAP: usize = 64;
 /// Bounded deadline granted to one usage flush pass.
-pub(crate) const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
+const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
 
 /// Builds a bounded statement budget for one usage flush round.
 pub(crate) fn usage_flush_budget() -> TimeoutBudget {
@@ -94,10 +70,7 @@ pub struct InvalidationRx {
 impl InvalidationRx {
   /// Builds one worker endpoint over its watch stream and user-revoke stream.
   #[must_use]
-  pub(crate) const fn new(
-    watch: WatchWorker,
-    user_rx: AsyncRx<spsc::Ring<RuntimeInvalidation>>,
-  ) -> Self {
+  const fn new(watch: WatchWorker, user_rx: AsyncRx<spsc::Ring<RuntimeInvalidation>>) -> Self {
     Self {
       watch,
       user_rx,
@@ -108,14 +81,14 @@ impl InvalidationRx {
 
   /// Attaches the Infra core's lock-free notify/cancel fanout receiver.
   #[must_use]
-  pub(crate) fn with_signal_rx(mut self, signal_rx: NodeSignalRx) -> Self {
+  fn with_signal_rx(mut self, signal_rx: NodeSignalRx) -> Self {
     self.signal_rx = Some(signal_rx);
     self
   }
 
   /// Attaches this SQL core's cross-core parallel scheduling endpoint.
   #[must_use]
-  pub(crate) fn with_parallel_endpoint(mut self, endpoint: ParallelEndpoint) -> Self {
+  fn with_parallel_endpoint(mut self, endpoint: ParallelEndpoint) -> Self {
     self.parallel = Some(endpoint);
     self
   }
@@ -147,24 +120,6 @@ impl InvalidationRx {
   }
 }
 
-/// Completion sender of one worker invalidation endpoint.
-type EndpointTx = MAsyncTx<mpmc::One<InvalidationRx>>;
-/// Live wake handle, executor state, invalidation endpoint sender and summary sender of one SQL core.
-type WakePair = (usize, PlatWake, CoreState, EndpointTx, SummaryTx);
-/// Per-worker SPSC sender into the Infra wake multiplexer.
-type WakeTx = AsyncTx<spsc::Ring<WakePair>>;
-/// Infra multiplexer receiving one startup wake pair per SQL worker.
-type WakeMux = Mux<spsc::Ring<WakePair>>;
-/// Single-slot handoff routing the usage receiver to the Infra core.
-type UsageRecvRx = MAsyncRx<mpmc::One<UsageReceiver>>;
-/// Single-slot handoff routing the node report receiver to the Infra core.
-type ReportRecvRx = MAsyncRx<mpmc::One<CoreReportRx>>;
-/// Per-worker SPSC sender into the Infra completion multiplexer.
-type DoneTx = AsyncTx<spsc::Ring<()>>;
-/// Infra multiplexer receiving one exit notice per SQL worker.
-type DoneMux = Mux<spsc::Ring<()>>;
-/// One worker core state reported to the Infra core, stored by dense core index.
-type ReportedWake = Option<(PlatWake, CoreState, EndpointTx, SummaryTx)>;
 /// Shutdown receiver paired with a `CloseHandle`.
 type StopRx = MAsyncRx<mpmc::Null>;
 
@@ -199,37 +154,6 @@ enum TopoRunMode<'a> {
   },
   /// Unpinned execution reserved for multi-core local tests without hard CPU pinning.
   Unpinned { core_cnt: usize },
-}
-
-/// Control channels handed to one SQL worker core.
-struct SqlChannel<'a> {
-  usage: &'a UsageSender,
-  usage_batch: Option<LocalUsageTx>,
-  report: &'a CoreReportTx,
-  wake: WakeTx,
-  done: DoneTx,
-  /// Shutdown receiver observed by the core's background advisory renewal.
-  stop: &'a StopRx,
-  /// Broadcast receiver closed by Infra after `collector.flush` completes.
-  infra_flushed: &'a StopRx,
-  /// Whether SQL core startup should seed the default org/db/role catalog.
-  seed: bool,
-}
-
-/// Inputs of the dedicated Infra core.
-struct InfraInput<'a> {
-  stop: &'a StopRx,
-  source: &'a MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
-  worker_cnt: usize,
-  wake_mux: WakeMux,
-  usage_recv: &'a UsageRecvRx,
-  usage_batch_recv: &'a UsageBatchMuxRx,
-  report_recv: &'a ReportRecvRx,
-  done_mux: DoneMux,
-  /// Broadcast close handle released after `collector.flush` finishes.
-  infra_flushed_tx: Option<CloseHandle<mpmc::Null>>,
-  origin_wake: &'a PlatWake,
-  origin_state: &'a CoreState,
 }
 
 /// Resolves the ordered `(PlatTopo, Vec<CpuInfo>)` core plan once before creating
@@ -490,6 +414,18 @@ where
   )
 }
 
+/// Validates an unpinned configuration and returns `(inner_cfg, core_cnt)`.
+fn validate_unpinned_cfg(cfg: AnyDbConfig) -> Result<(AnyDbConfig, usize)> {
+  let cfg = cfg.validate()?;
+  let core_cnt = cfg.core_cnt();
+  if core_cnt < 2 {
+    return Err(Error::Runtime(Box::new(String::from(
+      "the N + 1 topology needs one Infra and at least one SQL core",
+    ))));
+  }
+  Ok((cfg.into_inner(), core_cnt))
+}
+
 /// Boots the `N + 1` topology without hard OS CPU pinning with explicit [`CoreIoCtxCfg`] and catalog seed flag.
 ///
 /// # Errors
@@ -512,15 +448,9 @@ where
   Fut: Future<Output = CoreResult<(), String>>,
 {
   let (io_cfg, seed) = io_seed;
-  let cfg = cfg.validate()?;
-  let core_cnt = cfg.core_cnt();
-  if core_cnt < 2 {
-    return Err(Error::Runtime(Box::new(String::from(
-      "the N + 1 topology needs one Infra and at least one SQL core",
-    ))));
-  }
+  let (cfg, core_cnt) = validate_unpinned_cfg(cfg)?;
   run_topology_with_mode::<B, S, Boot, Bf, W, Fut, NoopPostStop, _>(
-    cfg.into_inner(),
+    cfg,
     (TopoRunMode::Unpinned { core_cnt }, io_cfg, seed),
     runtime,
     stop,
@@ -553,16 +483,10 @@ where
   Pfut: Future<Output = CoreResult<(), String>>,
 {
   let (io_cfg, seed) = io_seed;
-  let cfg = cfg.validate()?;
-  let core_cnt = cfg.core_cnt();
-  if core_cnt < 2 {
-    return Err(Error::Runtime(Box::new(String::from(
-      "the N + 1 topology needs one Infra and at least one SQL core",
-    ))));
-  }
+  let (cfg, core_cnt) = validate_unpinned_cfg(cfg)?;
   let (worker, post_flush_stop) = hooks;
   run_topology_with_mode::<B, S, Boot, Bf, W, Fut, PostStop, Pfut>(
-    cfg.into_inner(),
+    cfg,
     (TopoRunMode::Unpinned { core_cnt }, io_cfg, seed),
     runtime,
     stop,
@@ -603,18 +527,19 @@ where
     ))));
   }
   let worker_cnt = core_cnt.saturating_sub(1);
-  let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
-  let usage_recv_rx = handoff_one(usage_receiver, "usage receiver routing failed")?;
-  // Retained on `mpsc::bounded_async`: `CoreReportTx` is cloned across tasks in
-  // `cluster/lease.rs`, outside this change scope.
-  let (report_tx, report_rx) = mpsc::bounded_async::<CoreReport>(CORE_REPORT_CAP);
-  let report_recv_rx = handoff_one(report_rx, "node report receiver routing failed")?;
-  let (wake_mux_rx, wake_slot_li) = spsc_mux_slots::<WakePair>(worker_cnt, "wake")?;
-  let (done_mux_rx, done_slot_li) = spsc_mux_slots::<()>(worker_cnt, "done")?;
-  let (infra_flushed_tx, infra_flushed_rx) = mpmc::null_async();
-  let infra_flushed_slot = handoff_one(infra_flushed_tx, "infra flushed routing failed")?;
-  let (usage_batch_mux_rx, usage_batch_slot_li) =
-    spsc_batch_mux_slots(worker_cnt, LOCAL_USAGE_BATCH_RING_CAP, "usage_batch")?;
+  let bus = TopologyBus::new(worker_cnt)?;
+  let run_ctx = CoreRunCtx {
+    cfg: &cfg,
+    plugin_set: runtime.plugin_set,
+    boot: &runtime.boot,
+    worker: &worker,
+    post_flush_stop,
+    stop,
+    source,
+    worker_cnt,
+    require_pin,
+    seed,
+  };
   let sql_poll_mode = sql_poll_mode_from_env();
   let sql_buf_cfg = sql_worker_net_buf_pool_cfg();
   let configure = |core_idx: usize, _cpu: &CpuInfo, builder: RuntimeBuilder| {
@@ -628,136 +553,7 @@ where
         .poll_mode(sql_poll_mode)
     }
   };
-  let body = |ctx: CoreCtx| {
-    let cfg = &cfg;
-    let worker = &worker;
-    let runtime = &runtime;
-    let boot_engine = &runtime.boot;
-    let usage_sender = &usage_sender;
-    let report_tx = &report_tx;
-    let wake_slot_li = &wake_slot_li;
-    let done_slot_li = &done_slot_li;
-    let wake_mux_rx = &wake_mux_rx;
-    let done_mux_rx = &done_mux_rx;
-    let usage_recv_rx = &usage_recv_rx;
-    let usage_batch_mux_rx = &usage_batch_mux_rx;
-    let usage_batch_slot_li = &usage_batch_slot_li;
-    let report_recv_rx = &report_recv_rx;
-    let infra_flushed_slot = &infra_flushed_slot;
-    let infra_flushed_rx = &infra_flushed_rx;
-    async move {
-      let core_pinned = pin_verify(ctx.cpu.id);
-      let role = if ctx.core_idx == 0 {
-        CoreRole::Infra
-      } else {
-        CoreRole::Sql
-      };
-      let mut infra_flushed_tx = if role == CoreRole::Infra {
-        infra_flushed_slot.try_recv().ok()
-      } else {
-        None
-      };
-      let boot = CoreBoot {
-        core_idx: ctx.core_idx,
-        cpu_id: ctx.cpu.id,
-        pinned: core_pinned,
-        role,
-      };
-      if require_pin && !core_pinned {
-        drop(infra_flushed_tx.take());
-        return (
-          boot,
-          Err(format!(
-            "CPU pin verification failed for core {} on cpu {}",
-            ctx.core_idx, ctx.cpu.id
-          )),
-        );
-      }
-      let outcome = if role == CoreRole::Infra {
-        let wake_mux = wake_mux_rx
-          .try_recv()
-          .map_err(|_| String::from("wake mux was not routed to the Infra core"));
-        let done_mux = done_mux_rx
-          .try_recv()
-          .map_err(|_| String::from("done mux was not routed to the Infra core"));
-        match (wake_mux, done_mux) {
-          (Ok(wake_mux), Ok(done_mux)) => {
-            let origin_wake = ctx.local_wake();
-            let origin_state = ctx.core_state().clone();
-            let mut input = InfraInput {
-              stop,
-              source,
-              worker_cnt,
-              wake_mux,
-              usage_recv: usage_recv_rx,
-              usage_batch_recv: usage_batch_mux_rx,
-              report_recv: report_recv_rx,
-              done_mux,
-              infra_flushed_tx: infra_flushed_tx.take(),
-              origin_wake: &origin_wake,
-              origin_state: &origin_state,
-            };
-            pinned(|| infra_core::<B, S, _, _, _, _>(cfg, &mut input, boot_engine, post_flush_stop))
-              .await
-          }
-          (Err(err), _) | (_, Err(err)) => {
-            drop(infra_flushed_tx.take());
-            let post_res = match post_flush_stop {
-              Some(hook) => pinned(|| hook(0)).await,
-              None => Ok(()),
-            };
-            merge_core_outcome(Err(err), post_res)
-          }
-        }
-      } else {
-        let slot_idx = ctx.core_idx.saturating_sub(1);
-        let wake = wake_slot_li
-          .get(slot_idx)
-          .and_then(|rx| rx.try_recv().ok())
-          .ok_or_else(|| String::from("wake sender was not routed to the SQL core"));
-        let done = done_slot_li
-          .get(slot_idx)
-          .and_then(|rx| rx.try_recv().ok())
-          .ok_or_else(|| String::from("done sender was not routed to the SQL core"));
-        match (wake, done) {
-          (Ok(wake), Ok(done)) => {
-            let mut channel = SqlChannel {
-              usage: usage_sender,
-              usage_batch: usage_batch_slot_li
-                .get(slot_idx)
-                .and_then(|rx| rx.try_recv().ok()),
-              report: report_tx,
-              wake,
-              done,
-              stop,
-              infra_flushed: infra_flushed_rx,
-              seed,
-            };
-            pinned(|| {
-              sql_core(
-                cfg,
-                runtime.plugin_set,
-                &ctx,
-                (worker, post_flush_stop),
-                &mut channel,
-                boot_engine,
-              )
-            })
-            .await
-          }
-          (Err(err), _) | (_, Err(err)) => {
-            wait_infra_usage_flushed(ctx.core_idx, infra_flushed_rx).await;
-            let post_res = match post_flush_stop {
-              Some(hook) => pinned(|| hook(ctx.core_idx)).await,
-              None => Ok(()),
-            };
-            merge_core_outcome(Err(err), post_res)
-          }
-        }
-      };
-      (boot, outcome)
-    }
-  };
+  let body = |ctx: CoreCtx| run_core_task::<B, S, _, _, _, _, _, _>(ctx, &bus, &run_ctx);
   let result = match mode {
     TopoRunMode::Resolved { topo, cpu_li } => run_each_resolved(topo, cpu_li, configure, body),
     TopoRunMode::Unpinned { core_cnt } => run_each_unpinned_with(core_cnt, configure, body),

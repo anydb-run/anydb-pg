@@ -17,19 +17,12 @@ use anydb_usage::{HOUR_MS, LocalMetaUsageBatch, LocalMetaUsageMap, LocalUsageBat
 use hio_chan::{AsyncTx, TrySendErr, spsc};
 use hio_exec::timeout;
 
-use super::{
-  catalog_view::{CatalogSnapCache, StatsTableCache, SysViewSnapCache},
-  runtime::{TxIdAllocCache, TxIdScopeGen},
-};
+use super::catalog_view::{CatalogSnapCache, StatsTableCache, SysViewSnapCache};
 use crate::static_rel::StaticSchemaRegistry;
 
 /// Snapshot of bounded per-core metadata cache occupancy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataCacheStats {
-  /// Strong entries resident in `txid_alloc_map`.
-  pub txid_strong_len: usize,
-  /// Weak entries still referenced by live transactions.
-  pub txid_weak_len: usize,
   /// Cached table statistics entries.
   pub stats_len: usize,
   /// Estimated bytes occupied by cached table statistics.
@@ -371,19 +364,6 @@ impl IdleDbTracker {
 }
 
 impl<B: KvStore + Clone + 'static> EngineCtx<B> {
-  /// Captures the current drop/eviction generation of `(org_id, db_id)`.
-  pub(crate) fn txid_scope_gen(&self, org_id: OrgId, db_id: DatabaseId) -> TxIdScopeGen {
-    self
-      .inval
-      .db_state
-      .borrow()
-      .get(&(org_id, db_id))
-      .map_or_else(TxIdScopeGen::default, |state| TxIdScopeGen {
-        evicted_inv_gen: state.evicted_inv_gen,
-        dropped_ts: state.dropped_ts,
-      })
-  }
-
   /// Pins `(org_id, db_id)` so idle LRU eviction skips it while active.
   pub fn pin_db(&self, org_id: OrgId, db_id: DatabaseId) {
     self.inval.idle_db.borrow_mut().pin(org_id, db_id);
@@ -445,11 +425,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       self.plugin.host.clear_db_ext_scope(org_id, db_id, &mut reg);
     }
     self.plugin.host.clear_db_gen(org_id, db_id);
-    self
-      .catalog
-      .txid_alloc_map
-      .borrow_mut()
-      .evict_db(org_id, db_id);
     self.catalog.stats_cache.evict_db(org_id, db_id);
     self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
     self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
@@ -509,10 +484,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Snapshot of bounded per-core metadata cache occupancy.
   #[must_use]
   pub fn metadata_cache_stats(&self) -> MetadataCacheStats {
-    let txid = self.catalog.txid_alloc_map.borrow();
     MetadataCacheStats {
-      txid_strong_len: txid.strong_len(),
-      txid_weak_len: txid.weak_len(),
       stats_len: self.catalog.stats_cache.len(),
       stats_bytes: self.catalog.stats_cache.size_bytes(),
       catalog_snap_len: self.catalog.catalog_snap_cache.len(),
@@ -552,8 +524,6 @@ pub(crate) struct CatalogPlane<B: KvStore> {
   pub(crate) auto_id: Rc<AutoIdCache<B>>,
   /// Cluster-global identifier allocator over `SYS_AUTOID`.
   pub(crate) sys_id: Rc<SysIdAllocator<KvAutoIdStore<B>>>,
-  /// Bounded strong+weak cache of per-database durable write-xid allocators.
-  pub(crate) txid_alloc_map: RefCell<TxIdAllocCache<B>>,
   /// Byte-weighted SIEVE cache of decoded `SYS_STATS` catalogs.
   pub(crate) stats_cache: StatsTableCache,
   /// Byte-weighted SIEVE cache of shared base `EmbedCatalog` snapshots.

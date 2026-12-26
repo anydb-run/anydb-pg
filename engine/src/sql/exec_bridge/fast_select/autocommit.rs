@@ -186,7 +186,8 @@ fn encode_row_v2_direct_into_flat(
   out: &mut FastFlatOut<'_>,
 ) -> PgResult<usize> {
   const STACK_CELL_CAP: usize = 32;
-  let parsed = RowV2::parse(raw, RowKeyAad::new(keyspace_id, key))
+  let schema = fast.store.row_schema();
+  let parsed = RowV2::parse_dense(raw, schema, RowKeyAad::new(keyspace_id, key))
     .map_err(|err| store_error_diag(err.into()))?;
   let need = direct.sorted_col_id_li.len();
   let mut stack = [RowCell::Absent; STACK_CELL_CAP];
@@ -199,7 +200,7 @@ fn encode_row_v2_direct_into_flat(
   };
   let mut pos = 0_usize;
   parsed
-    .visit_col_li::<TupleError, _>(&direct.sorted_col_id_li, |_, cell| {
+    .visit_dense_col_li::<TupleError, _>(schema, &direct.sorted_col_id_li, |_, cell| {
       if let Some(slot) = cell_li.get_mut(pos) {
         *slot = cell;
       }

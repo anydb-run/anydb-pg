@@ -7,6 +7,7 @@ use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::try_auth
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
 use anydb_spi_plugin::{
   PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
+  PluginSetBuf,
 };
 use anydb_spi_type::{Datum as SpiDatum, OwnedDatum as SpiOwnedDatum, SqlType as SpiSqlType};
 use hio::{MockRuntime, Runtime};
@@ -20,7 +21,10 @@ fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> 
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-fn spi_count_fn(_args: &[SpiDatum<'_>], ctx: &mut dyn PluginHost) -> PluginResult<SpiOwnedDatum> {
+fn spi_count_fn<H: PluginHost + ?Sized>(
+  _args: &[SpiDatum<'_>],
+  ctx: &mut H,
+) -> PluginResult<SpiOwnedDatum> {
   let out = ctx.exec_sql("SELECT count(*) FROM spi_items", true, 0)?;
   let val = out
     .row_li
@@ -55,11 +59,11 @@ impl PgPlugin for PortalSpiPlugin {
     FUNCS
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[SpiDatum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> PluginResult<SpiOwnedDatum> {
     if name == "portal_spi_cnt" {
       return spi_count_fn(arg_li, host);
@@ -67,13 +71,14 @@ impl PgPlugin for PortalSpiPlugin {
     Ok(SpiOwnedDatum::Null)
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[SpiOwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> PluginResult<Vec<Vec<SpiOwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[SpiDatum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> PluginResult<()> {
+    Ok(())
   }
 }
 

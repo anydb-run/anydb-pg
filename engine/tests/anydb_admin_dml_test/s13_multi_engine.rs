@@ -5,7 +5,7 @@ use anydb_pg_engine::{CreateRoleSpec, PgEngineAdapter};
 use anydb_pg_proto::ServerSecret;
 use anydb_spi_tenant::{
   AuthSession, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, ProvisionReq,
-  ProvisionRes, Result as SpiResult, RetireReq,
+  ProvisionRes, RetireReq, TenantResult as SpiResult,
 };
 use anydb_spi_type::{PrincipalId, TenantId};
 use anydb_tenant::{CAP_TENANT_ADMIN, ResourceArgs};
@@ -30,7 +30,9 @@ impl EngineAdapterSpi for TestS3BucketAdapter {
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-      return Err(anydb_spi_tenant::Error::InvalidResourceName(name.into()));
+      return Err(anydb_spi_tenant::TenantErr::InvalidResourceName(
+        name.into(),
+      ));
     }
     Ok(())
   }
@@ -41,7 +43,7 @@ impl EngineAdapterSpi for TestS3BucketAdapter {
 
   fn encode_credential(kind: u8, bytes: &[u8]) -> SpiResult<CredentialPayload> {
     if bytes.is_empty() {
-      return Err(anydb_spi_tenant::Error::InvalidCredential);
+      return Err(anydb_spi_tenant::TenantErr::InvalidCredential);
     }
     Ok(CredentialPayload::new(kind, bytes.to_vec()))
   }
@@ -71,7 +73,7 @@ fn s13_pg_adapter_and_same_name_s3_buckets_isolated_across_tenants() -> TestResu
       assert!(
         matches!(
           err,
-          anydb_spi_tenant::Error::InvalidResourceName(ref got) if got.as_ref() == bad
+          anydb_spi_tenant::TenantErr::InvalidResourceName(ref got) if got.as_ref() == bad
         ),
         "unexpected validation error for {bad:?}: {err:?}"
       );
@@ -82,7 +84,7 @@ fn s13_pg_adapter_and_same_name_s3_buckets_isolated_across_tenants() -> TestResu
     assert!(
       matches!(
         cfg_err,
-        anydb_spi_tenant::Error::InvalidConfig(ref msg) if msg.contains("64 KiB")
+        anydb_spi_tenant::TenantErr::InvalidConfig(ref msg) if msg.contains("64 KiB")
       ),
       "unexpected config error: {cfg_err:?}"
     );

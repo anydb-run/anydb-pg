@@ -1,28 +1,271 @@
 use std::cell::RefCell;
 
-use anydb_cdc::{DEFAULT_PENDING_CAP, WatchRouter};
+use anydb_cdc::{DEFAULT_PENDING_CAP, InvalidationKey, WatchRouter};
 use anydb_ddl::GcLeaseStamp;
 use anydb_exec::parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker};
-use anydb_usage::{SETTLE_GRACE_MS, UsageTarget, settleable_hour_from_ms};
+use anydb_plugin_core::PluginSet;
+use anydb_usage::{
+  HOUR_MS, SETTLE_GRACE_MS, UsageReceiver, UsageSender, UsageTarget, channel_pair,
+  settleable_hour_from_ms,
+};
+use hio::{
+  rt::{PlatWake, tuning::CoreState},
+  spawn_local,
+  topo::pin_verify,
+};
+use hio_chan::{
+  AsyncTx, CloseHandle, MAsyncRx, MAsyncTx, Mux, mpmc, mpsc, oneshot::OneshotTx, spsc,
+};
+use hio_exec::timeout;
+use hio_sync::AbortSource;
 
 use super::{usage_batch::*, *};
 use crate::{
-  engine::LOCAL_USAGE_FLUSH_INTERVAL_MS,
+  engine::{LOCAL_USAGE_BATCH_RING_CAP, LOCAL_USAGE_FLUSH_INTERVAL_MS, LocalUsageTx},
   instance::{
-    engine_key_of,
+    CoreRole, builder, cdc, engine_key_of,
     gc_maint::{GcLeaseReq, MaintCursorState, ensure_gc_lease, run_holder_sweeps},
     index_recovery,
     infra::{CoreClient, SsiGcCursor, finish_node_shutdown, gc_ssi_epoch_tick},
     renew, with_core_client_mut,
   },
-  sql::flush_engine_table_locks,
+  sql::{flush_engine_table_locks, pinned, util::unix_now_ms},
 };
 
 mod infra;
 mod report;
 
-pub(super) use self::infra::infra_core;
-use self::report::{LeasePublishStamp, drain_report_li};
+use self::{
+  infra::infra_core,
+  report::{LeasePublishStamp, drain_report_li},
+};
+
+/// Depth of the worker-to-Infra watermark/snapshot report ring.
+const CORE_REPORT_CAP: usize = 256;
+/// Depth of each Infra-to-worker watermark summary ring.
+const WATERMARK_SUMMARY_CAP: usize = 64;
+/// Completion sender of one worker invalidation endpoint.
+type EndpointTx = MAsyncTx<mpmc::One<InvalidationRx>>;
+/// Live wake handle, executor state, invalidation endpoint sender and summary sender of one SQL core.
+type WakePair = (usize, PlatWake, CoreState, EndpointTx, SummaryTx);
+/// Per-worker SPSC sender into the Infra wake multiplexer.
+type WakeTx = AsyncTx<spsc::Ring<WakePair>>;
+/// Infra multiplexer receiving one startup wake pair per SQL worker.
+type WakeMux = Mux<spsc::Ring<WakePair>>;
+/// Single-slot handoff routing the usage receiver to the Infra core.
+type UsageRecvRx = MAsyncRx<mpmc::One<UsageReceiver>>;
+/// Single-slot handoff routing the node report receiver to the Infra core.
+type ReportRecvRx = MAsyncRx<mpmc::One<CoreReportRx>>;
+/// Per-worker SPSC sender into the Infra completion multiplexer.
+type DoneTx = AsyncTx<spsc::Ring<()>>;
+/// Infra multiplexer receiving one exit notice per SQL worker.
+type DoneMux = Mux<spsc::Ring<()>>;
+/// One worker core state reported to the Infra core, stored by dense core index.
+type ReportedWake = Option<(PlatWake, CoreState, EndpointTx, SummaryTx)>;
+
+/// Control channels handed to one SQL worker core.
+struct SqlChannel<'a> {
+  usage: &'a UsageSender,
+  usage_batch: Option<LocalUsageTx>,
+  report: &'a CoreReportTx,
+  wake: WakeTx,
+  done: DoneTx,
+  /// Shutdown receiver observed by the core's background advisory renewal.
+  stop: &'a StopRx,
+  /// Broadcast receiver closed by Infra after `collector.flush` completes.
+  infra_flushed: &'a StopRx,
+  /// Whether SQL core startup should seed the default org/db/role catalog.
+  seed: bool,
+}
+
+/// Inputs of the dedicated Infra core.
+struct InfraInput<'a> {
+  stop: &'a StopRx,
+  source: &'a MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  worker_cnt: usize,
+  wake_mux: WakeMux,
+  usage_recv: &'a UsageRecvRx,
+  usage_batch_recv: &'a UsageBatchMuxRx,
+  report_recv: &'a ReportRecvRx,
+  done_mux: DoneMux,
+  /// Broadcast close handle released after `collector.flush` finishes.
+  infra_flushed_tx: Option<CloseHandle<mpmc::Null>>,
+  origin_wake: &'a PlatWake,
+  origin_state: &'a CoreState,
+}
+
+/// Cross-core channel bus allocated once per topology run.
+pub(super) struct TopologyBus {
+  usage_sender: UsageSender,
+  usage_recv_rx: UsageRecvRx,
+  report_tx: CoreReportTx,
+  report_recv_rx: ReportRecvRx,
+  wake_mux_rx: MuxSlotRx<WakePair>,
+  wake_slot_li: Vec<ChanSlotRx<WakePair>>,
+  done_mux_rx: MuxSlotRx<()>,
+  done_slot_li: Vec<ChanSlotRx<()>>,
+  infra_flushed_slot: MAsyncRx<mpmc::One<CloseHandle<mpmc::Null>>>,
+  infra_flushed_rx: StopRx,
+  usage_batch_mux_rx: UsageBatchMuxRx,
+  usage_batch_slot_li: Vec<UsageBatchSlotRx>,
+}
+
+impl TopologyBus {
+  pub(super) fn new(worker_cnt: usize) -> Result<Self> {
+    let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
+    let usage_recv_rx = handoff_one(usage_receiver, "usage receiver routing failed")?;
+    // Retained on `mpsc::bounded_async`: `CoreReportTx` is cloned across tasks in
+    // `cluster/lease.rs`, outside this change scope.
+    let (report_tx, report_rx) = mpsc::bounded_async::<CoreReport>(CORE_REPORT_CAP);
+    let report_recv_rx = handoff_one(report_rx, "node report receiver routing failed")?;
+    let (wake_mux_rx, wake_slot_li) = spsc_mux_slots::<WakePair>(worker_cnt, "wake")?;
+    let (done_mux_rx, done_slot_li) = spsc_mux_slots::<()>(worker_cnt, "done")?;
+    let (infra_flushed_tx, infra_flushed_rx) = mpmc::null_async();
+    let infra_flushed_slot = handoff_one(infra_flushed_tx, "infra flushed routing failed")?;
+    let (usage_batch_mux_rx, usage_batch_slot_li) =
+      spsc_batch_mux_slots(worker_cnt, LOCAL_USAGE_BATCH_RING_CAP, "usage_batch")?;
+    Ok(Self {
+      usage_sender,
+      usage_recv_rx,
+      report_tx,
+      report_recv_rx,
+      wake_mux_rx,
+      wake_slot_li,
+      done_mux_rx,
+      done_slot_li,
+      infra_flushed_slot,
+      infra_flushed_rx,
+      usage_batch_mux_rx,
+      usage_batch_slot_li,
+    })
+  }
+}
+
+/// Shared read-only run configuration passed to each pinned or unpinned core.
+pub(super) struct CoreRunCtx<'a, Boot, W, PostStop> {
+  pub(super) cfg: &'a AnyDbConfig,
+  pub(super) plugin_set: &'a PluginSet,
+  pub(super) boot: &'a Boot,
+  pub(super) worker: &'a W,
+  pub(super) post_flush_stop: Option<&'a PostStop>,
+  pub(super) stop: &'a StopRx,
+  pub(super) source: &'a MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  pub(super) worker_cnt: usize,
+  pub(super) require_pin: bool,
+  pub(super) seed: bool,
+}
+
+/// Executes one core (Infra or SQL) and returns its boot record paired with its outcome.
+pub(super) async fn run_core_task<B, S, Boot, Bf, W, Fut, PostStop, Pfut>(
+  ctx: CoreCtx,
+  bus: &TopologyBus,
+  run: &CoreRunCtx<'_, Boot, W, PostStop>,
+) -> CoreBootOutcome
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B>,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = CoreResult<(), String>>,
+  PostStop: Fn(usize) -> Pfut + Sync,
+  Pfut: Future<Output = CoreResult<(), String>>,
+{
+  let core_pinned = pin_verify(ctx.cpu.id);
+  let role = if ctx.core_idx == 0 {
+    CoreRole::Infra
+  } else {
+    CoreRole::Sql
+  };
+  let mut infra_flushed_tx = if role == CoreRole::Infra {
+    bus.infra_flushed_slot.try_recv().ok()
+  } else {
+    None
+  };
+  let boot = CoreBoot {
+    core_idx: ctx.core_idx,
+    cpu_id: ctx.cpu.id,
+    pinned: core_pinned,
+    role,
+  };
+  if run.require_pin && !core_pinned {
+    drop(infra_flushed_tx.take());
+    return (
+      boot,
+      Err(format!(
+        "CPU pin verification failed for core {} on cpu {}",
+        ctx.core_idx, ctx.cpu.id
+      )),
+    );
+  }
+  let outcome = if role == CoreRole::Infra {
+    run_infra_core_entry::<B, S, _, _, _, _>(
+      run.cfg,
+      InfraRoute {
+        stop: run.stop,
+        source: run.source,
+        worker_cnt: run.worker_cnt,
+        wake_mux_rx: &bus.wake_mux_rx,
+        done_mux_rx: &bus.done_mux_rx,
+        usage_recv_rx: &bus.usage_recv_rx,
+        usage_batch_mux_rx: &bus.usage_batch_mux_rx,
+        report_recv_rx: &bus.report_recv_rx,
+        infra_flushed_tx: infra_flushed_tx.take(),
+        ctx: &ctx,
+      },
+      run.boot,
+      run.post_flush_stop,
+    )
+    .await
+  } else {
+    run_sql_core_entry(
+      run.cfg,
+      run.plugin_set,
+      (run.worker, run.post_flush_stop),
+      SqlRoute {
+        usage: &bus.usage_sender,
+        usage_batch_slot_li: &bus.usage_batch_slot_li,
+        report: &bus.report_tx,
+        wake_slot_li: &bus.wake_slot_li,
+        done_slot_li: &bus.done_slot_li,
+        stop: run.stop,
+        infra_flushed: &bus.infra_flushed_rx,
+        seed: run.seed,
+        ctx: &ctx,
+      },
+      run.boot,
+    )
+    .await
+  };
+  (boot, outcome)
+}
+
+/// Routed Infra-core channels handed from `run_topology_with_mode`.
+struct InfraRoute<'a> {
+  pub(super) stop: &'a StopRx,
+  pub(super) source: &'a MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  pub(super) worker_cnt: usize,
+  pub(super) wake_mux_rx: &'a MuxSlotRx<WakePair>,
+  pub(super) done_mux_rx: &'a MuxSlotRx<()>,
+  pub(super) usage_recv_rx: &'a UsageRecvRx,
+  pub(super) usage_batch_mux_rx: &'a UsageBatchMuxRx,
+  pub(super) report_recv_rx: &'a ReportRecvRx,
+  pub(super) infra_flushed_tx: Option<CloseHandle<mpmc::Null>>,
+  pub(super) ctx: &'a CoreCtx,
+}
+
+/// Routed SQL-core channels handed from `run_topology_with_mode`.
+struct SqlRoute<'a> {
+  pub(super) usage: &'a UsageSender,
+  pub(super) usage_batch_slot_li: &'a [UsageBatchSlotRx],
+  pub(super) report: &'a CoreReportTx,
+  pub(super) wake_slot_li: &'a [ChanSlotRx<WakePair>],
+  pub(super) done_slot_li: &'a [ChanSlotRx<()>],
+  pub(super) stop: &'a StopRx,
+  pub(super) infra_flushed: &'a StopRx,
+  pub(super) seed: bool,
+  pub(super) ctx: &'a CoreCtx,
+}
 
 impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Latest GC lease leadership published by the Infra core.
@@ -124,11 +367,11 @@ async fn send_done(done: &mut DoneTx) {
   }
 }
 
-/// Bounded wait for Infra core's final usage flush before tearing down worker backends.
+/// Bounded fallback wait for Infra flush after `stop` has already closed.
 const INFRA_FLUSH_WAIT_TIMEOUT_MS: u64 = USAGE_FLUSH_TIMEOUT_MS * 3 + 2_000;
 
 /// One core boot record paired with its execution outcome.
-pub(super) type CoreBootOutcome = (CoreBoot, CoreResult<(), String>);
+type CoreBootOutcome = (CoreBoot, CoreResult<(), String>);
 
 fn is_infra_symptom(err: &str) -> bool {
   err.contains("SQL worker did not report")
@@ -175,7 +418,7 @@ pub(super) fn pick_root_failure(result: Vec<CoreBootOutcome>) -> (Vec<CoreBoot>,
 }
 
 /// Merges a core loop outcome with its post-flush backend shutdown outcome.
-pub(super) fn merge_core_outcome(
+fn merge_core_outcome(
   primary: CoreResult<(), String>,
   post_flush: CoreResult<(), String>,
 ) -> CoreResult<(), String> {
@@ -189,25 +432,154 @@ pub(super) fn merge_core_outcome(
   }
 }
 
-/// Waits until Infra closes `infra_flushed` after `collector.flush` (or times out).
-pub(super) async fn wait_infra_usage_flushed(core_idx: usize, infra_flushed: &StopRx) {
-  match timeout(
+/// Runs the optional post-flush shutdown hook and merges its outcome with `primary`.
+pub(super) async fn finish_with_post_stop<PostStop, Pfut>(
+  core_idx: usize,
+  primary: CoreResult<(), String>,
+  post_flush_stop: Option<&PostStop>,
+) -> CoreResult<(), String>
+where
+  PostStop: Fn(usize) -> Pfut + Sync,
+  Pfut: Future<Output = CoreResult<(), String>>,
+{
+  let post_outcome = match post_flush_stop {
+    Some(hook) => pinned(|| hook(core_idx)).await,
+    None => Ok(()),
+  };
+  merge_core_outcome(primary, post_outcome)
+}
+
+/// Waits until Infra closes `infra_flushed` after `collector.flush`.
+///
+/// While `stop` remains open (sibling workers are still draining under
+/// `shutdown_grace_ms`), this waits without a short wall-clock timeout so early
+/// exiting workers never close shared backends ahead of Infra's final flush.
+/// Once `stop` closes, a bounded fallback guards against core 0 exiting without
+/// dropping `infra_flushed_tx`.
+async fn wait_infra_usage_flushed(core_idx: usize, stop: &StopRx, infra_flushed: &StopRx) {
+  if matches!(
+    select(infra_flushed.recv(), stop.recv()).await,
+    Either::Left(_)
+  ) {
+    return;
+  }
+  if timeout(
     Duration::from_millis(INFRA_FLUSH_WAIT_TIMEOUT_MS),
     infra_flushed.recv(),
   )
   .await
+  .is_err()
   {
-    Ok(_) => {}
-    Err(_) => {
-      log::warn!(
-        "anydb: SQL core {core_idx} timed out waiting for Infra usage flush; closing backend"
-      );
+    log::warn!(
+      "anydb: SQL core {core_idx} timed out waiting for Infra usage flush after stop; closing backend"
+    );
+  }
+}
+
+/// Resolves routed Infra channels and runs the Infra core (or post-flush stop on routing failure).
+async fn run_infra_core_entry<B, S, Boot, Bf, PostStop, Pfut>(
+  cfg: &AnyDbConfig,
+  mut route: InfraRoute<'_>,
+  boot: &Boot,
+  post_flush_stop: Option<&PostStop>,
+) -> CoreResult<(), String>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B>,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  PostStop: Fn(usize) -> Pfut + Sync,
+  Pfut: Future<Output = CoreResult<(), String>>,
+{
+  let wake_mux = route
+    .wake_mux_rx
+    .try_recv()
+    .map_err(|_| String::from("wake mux was not routed to the Infra core"));
+  let done_mux = route
+    .done_mux_rx
+    .try_recv()
+    .map_err(|_| String::from("done mux was not routed to the Infra core"));
+  match (wake_mux, done_mux) {
+    (Ok(wake_mux), Ok(done_mux)) => {
+      let origin_wake = route.ctx.local_wake();
+      let origin_state = route.ctx.core_state().clone();
+      let mut input = InfraInput {
+        stop: route.stop,
+        source: route.source,
+        worker_cnt: route.worker_cnt,
+        wake_mux,
+        usage_recv: route.usage_recv_rx,
+        usage_batch_recv: route.usage_batch_mux_rx,
+        report_recv: route.report_recv_rx,
+        done_mux,
+        infra_flushed_tx: route.infra_flushed_tx.take(),
+        origin_wake: &origin_wake,
+        origin_state: &origin_state,
+      };
+      pinned(|| infra_core::<B, S, _, _, _, _>(cfg, &mut input, boot, post_flush_stop)).await
+    }
+    (Err(err), _) | (_, Err(err)) => {
+      drop(route.infra_flushed_tx.take());
+      finish_with_post_stop(0, Err(err), post_flush_stop).await
+    }
+  }
+}
+
+/// Resolves routed SQL channels and runs one SQL core (or waits for Infra flush on routing failure).
+async fn run_sql_core_entry<B, Boot, Bf, W, Fut, PostStop, Pfut>(
+  cfg: &AnyDbConfig,
+  plugin_set: &PluginSet,
+  hooks: (&W, Option<&PostStop>),
+  route: SqlRoute<'_>,
+  boot: &Boot,
+) -> CoreResult<(), String>
+where
+  B: KvStore + Clone + 'static,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = CoreResult<(), String>>,
+  PostStop: Fn(usize) -> Pfut + Sync,
+  Pfut: Future<Output = CoreResult<(), String>>,
+{
+  let (_, post_flush_stop) = hooks;
+  let slot_idx = route.ctx.core_idx.saturating_sub(1);
+  let wake = route
+    .wake_slot_li
+    .get(slot_idx)
+    .and_then(|rx| rx.try_recv().ok())
+    .ok_or_else(|| String::from("wake sender was not routed to the SQL core"));
+  let done = route
+    .done_slot_li
+    .get(slot_idx)
+    .and_then(|rx| rx.try_recv().ok())
+    .ok_or_else(|| String::from("done sender was not routed to the SQL core"));
+  match (wake, done) {
+    (Ok(wake), Ok(done)) => {
+      let mut channel = SqlChannel {
+        usage: route.usage,
+        usage_batch: route
+          .usage_batch_slot_li
+          .get(slot_idx)
+          .and_then(|rx| rx.try_recv().ok()),
+        report: route.report,
+        wake,
+        done,
+        stop: route.stop,
+        infra_flushed: route.infra_flushed,
+        seed: route.seed,
+      };
+      pinned(|| sql_core(cfg, plugin_set, route.ctx, hooks, &mut channel, boot)).await
+    }
+    (Err(err), _) | (_, Err(err)) => {
+      wait_infra_usage_flushed(route.ctx.core_idx, route.stop, route.infra_flushed).await;
+      finish_with_post_stop(route.ctx.core_idx, Err(err), post_flush_stop).await
     }
   }
 }
 
 /// Runs one SQL worker core and waits for Infra's post-usage-flush signal before closing backends.
-pub(super) async fn sql_core<B, Boot, Bf, W, Fut, PostStop, Pfut>(
+async fn sql_core<B, Boot, Bf, W, Fut, PostStop, Pfut>(
   cfg: &AnyDbConfig,
   plugin_set: &PluginSet,
   ctx: &CoreCtx,
@@ -226,12 +598,8 @@ where
 {
   let (worker, post_flush_stop) = hooks;
   let outcome = run_sql_core_inner(cfg, plugin_set, ctx, worker, channel, boot).await;
-  wait_infra_usage_flushed(ctx.core_idx, channel.infra_flushed).await;
-  let post_outcome = match post_flush_stop {
-    Some(hook) => hook(ctx.core_idx).await,
-    None => Ok(()),
-  };
-  merge_core_outcome(outcome, post_outcome)
+  wait_infra_usage_flushed(ctx.core_idx, channel.stop, channel.infra_flushed).await;
+  finish_with_post_stop(ctx.core_idx, outcome, post_flush_stop).await
 }
 
 async fn run_sql_core_inner<B, Boot, Bf, W, Fut>(

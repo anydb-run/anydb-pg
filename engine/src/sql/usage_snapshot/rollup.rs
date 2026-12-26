@@ -11,8 +11,8 @@ use anydb_spi_type::{
   DatabaseId as AnydbSpiTypeDatabaseId, RowCodec, RowScratch, SchemaId, TenantId,
 };
 use anydb_usage::{
-  GRANULARITY_LIFETIME, GRANULARITY_MONTH, MonthSummary, OrgSpaceSummary, UsageCtx,
-  UserSpaceSummary, month_end_hour,
+  GRANULARITY_LIFETIME, GRANULARITY_MONTH, MonthSummary, UsageCtx, month_end_hour,
+  org_space_from_rollups, user_space_from_rollups,
 };
 use ihash::{HashMap, HashSet};
 
@@ -107,48 +107,6 @@ pub(super) async fn load_tenant_id_li<B: KvStore + Clone + 'static>(
     .await
     .map_err(|err| pg_error("58000", err.to_string()))?;
   Ok(out)
-}
-
-fn org_space_from_rollups(
-  base: &UsageRollupRow,
-  extra: Option<&UsageRollupRow>,
-) -> OrgSpaceSummary {
-  let (meta_byte, org_meta_byte, table_cnt) = extra.map_or((0, 0, 0), |row| {
-    (
-      u64::try_from(row.byte_cnt.max(0)).unwrap_or(0),
-      row.in_byte,
-      u64::try_from(row.obj_cnt.max(0)).unwrap_or(0),
-    )
-  });
-  OrgSpaceSummary {
-    as_of_hour: base.in_byte,
-    data_byte: u64::try_from(base.byte_cnt.max(0)).unwrap_or(0),
-    meta_byte,
-    org_meta_byte,
-    db_cnt: base.req_cnt,
-    table_cnt,
-    obj_cnt: u64::try_from(base.obj_cnt.max(0)).unwrap_or(0),
-  }
-}
-
-fn user_space_from_rollups(
-  base: &UsageRollupRow,
-  extra: Option<&UsageRollupRow>,
-) -> UserSpaceSummary {
-  let (meta_byte, table_cnt) = extra.map_or((0, 0), |row| {
-    (
-      u64::try_from(row.byte_cnt.max(0)).unwrap_or(0),
-      u64::try_from(row.obj_cnt.max(0)).unwrap_or(0),
-    )
-  });
-  UserSpaceSummary {
-    as_of_hour: base.in_byte,
-    data_byte: u64::try_from(base.byte_cnt.max(0)).unwrap_or(0),
-    meta_byte,
-    db_cnt: base.req_cnt,
-    table_cnt,
-    obj_cnt: u64::try_from(base.obj_cnt.max(0)).unwrap_or(0),
-  }
 }
 
 fn month_summary_from_rollups(

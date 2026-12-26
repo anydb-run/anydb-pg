@@ -155,7 +155,7 @@ fn frozen_account_invalidation_rejects_and_restores_login() -> TestResult {
       .resolve_auth(&req, None, &token)
       .await
       .expect_err("frozen role must fail resolve_auth");
-    assert_eq!(auth_err, anydb_spi_tenant::Error::InvalidCredential);
+    assert_eq!(auth_err, anydb_spi_tenant::TenantErr::InvalidCredential);
     let access_diag = engine
       .validate_session_access(&lookup.identity, false, TimeoutBudget::empty())
       .await

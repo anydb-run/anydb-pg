@@ -22,7 +22,7 @@ use anydb_pg_sysview::SequenceState;
 use anydb_plan::{AggFunc, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc};
 use anydb_plugin_core::{PluginFuncDef, plugin_err};
 use anydb_spi_kv::KvStore;
-use anydb_spi_plugin::{PluginResult, PluginVolatility};
+use anydb_spi_plugin::{PluginResult, PluginSetBuf, PluginVolatility};
 use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_sql_dialect::PgDialect;
 use anydb_tenant::CAP_TENANT_ADMIN;
@@ -39,7 +39,7 @@ use crate::{
     GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
     check_billing_privilege,
   },
-  static_rel::{base_to_spi_datum, spi_datum_to_base, spi_to_base_datum},
+  static_rel::{base_to_spi_datum, spi_datum_to_base},
   tier2::{SqlRoutine, check_execute, definer_identity_in},
 };
 
@@ -633,15 +633,15 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static>(
           arg_ty_li,
           ret_ty,
           out_col_li,
-          Rc::new(move |arg_li, _ctx| {
-            let base_args: Vec<_> = arg_li.iter().cloned().map(spi_to_base_datum).collect();
+          Rc::new(move |arg_li, _ctx, out: &mut PluginSetBuf| {
+            let base_args: Vec<_> = arg_li.iter().copied().map(spi_datum_to_base).collect();
             let rows = cell.eval_set(&runtime_key, &base_args)?;
-            Ok(
-              rows
-                .into_iter()
-                .map(|r| r.into_iter().map(base_to_spi_datum).collect())
-                .collect(),
-            )
+            out.clear();
+            out.reserve_rows(rows.len(), rows.first().map_or(0, Vec::len));
+            for row in rows {
+              out.push_row_iter(row.into_iter().map(base_to_spi_datum))?;
+            }
+            Ok(())
           }),
         )
         .with_strict(routine.strict)
@@ -654,16 +654,16 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static>(
           arg_ty_li,
           ret_ty,
           out_col_li,
-          Rc::new(move |arg_li, _ctx| {
+          Rc::new(move |arg_li, _ctx, out: &mut PluginSetBuf| {
             let cell = upgrade_udf(&slot)?;
-            let base_args: Vec<_> = arg_li.iter().cloned().map(spi_to_base_datum).collect();
+            let base_args: Vec<_> = arg_li.iter().copied().map(spi_datum_to_base).collect();
             let rows = cell.eval_set(&runtime_key, &base_args)?;
-            Ok(
-              rows
-                .into_iter()
-                .map(|r| r.into_iter().map(base_to_spi_datum).collect())
-                .collect(),
-            )
+            out.clear();
+            out.reserve_rows(rows.len(), rows.first().map_or(0, Vec::len));
+            for row in rows {
+              out.push_row_iter(row.into_iter().map(base_to_spi_datum))?;
+            }
+            Ok(())
           }),
         )
         .with_strict(routine.strict)

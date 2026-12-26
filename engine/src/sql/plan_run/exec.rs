@@ -2,9 +2,10 @@
 
 use core::cell::Cell;
 
-use anydb_base::{DatabaseId, cold_stack};
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::TableId;
+use hio_exec::cold_stack;
 
 use super::{
   super::{prelude::*, *},

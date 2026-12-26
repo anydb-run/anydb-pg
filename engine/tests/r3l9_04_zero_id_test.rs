@@ -17,7 +17,7 @@ use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_rel_sys::{TenantChildRow, TenantChildRowKey, TenantRow};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
-use anydb_spi_tenant::Error as TenantErr;
+use anydb_spi_tenant::TenantErr;
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, SchemaId as SpiSchemaId, TenantId};
 use anydb_tenant::TenantMeta;
 use hio::MockRuntime;

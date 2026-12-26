@@ -15,7 +15,7 @@ use anydb_pg_engine::{
   AnyDbConfig, CreateRoleSpec, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation,
   auth::try_auth_lookup,
 };
-use anydb_spi_tenant::{CapMask, Error, SessionIdentity};
+use anydb_spi_tenant::{CapMask, SessionIdentity, TenantErr as Error};
 use auth::{exec, login_with as lookup};
 use hio::MockRuntime;
 use hio_exec::sleep;

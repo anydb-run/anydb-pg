@@ -8,7 +8,7 @@ PostgreSQL 19 logical replication in both directions between a standard PostgreS
 
 The outbound side is a `ReplSinkSpi` client of the shared `anydb_cdc` pipeline: it turns the already ordered `LogicalBatch` into `pgoutput` v1-v4, so an unmodified PostgreSQL 19 subscriber can run `CREATE SUBSCRIPTION` against `anydb`.
 
-The inbound side consumes a standard publisher, applies decoded batches through `ReplSourceSpi::apply_batch` with unchanged-TOAST preservation, and tags every write with `CdcOrigin::Replica` so the outbound CDC feed cannot echo it back.
+The inbound side consumes a standard publisher, applies decoded batches through `PgReplSource::apply_batch_abortable` with unchanged-TOAST preservation, and tags every write with `CdcOrigin::Replica` so the outbound CDC feed cannot echo it back.
 
 - [Outbound](#outbound)
 - [Frames](#frames)
@@ -68,7 +68,7 @@ async fn subscribe() -> anydb_pg_repl::Result<()> {
 
 `PgReplSubscriber` runs `IDENTIFY_SYSTEM`, `CREATE_REPLICATION_SLOT`, the initial `COPY`, and `START_REPLICATION ... (origin 'none', proto_version '4')`. `applied_lsn` exposes the last applied commit so the caller can persist it and call `resume_from` after a disconnect.
 
-`PgReplSource` implements `ReplSourceSpi` and applies each decoded upstream record through `apply_batch`. `InboundState` turns the received messages into `InboundSink` writes. `Origin` and logical `Message` records are consumed without changing state, `BeginPrepare` opens a two-phase transaction and `Prepare` hands it to `InboundSink::prepare`. An `'u'` column reads the current row from the store before the write and keeps the stored value; it is never written as `NULL`.
+`PgReplSource` applies each decoded upstream record through `apply_batch_abortable`. `InboundState` turns the received messages into `InboundSink` writes. `Origin` and logical `Message` records are consumed without changing state, `BeginPrepare` opens a two-phase transaction and `Prepare` hands it to `InboundSink::prepare`. An `'u'` column reads the current row from the store before the write and keeps the stored value; it is never written as `NULL`.
 
 The sink also receives `session_replication_role = replica`, and the source tags every transaction with `CdcOrigin::Replica(REPL_SOURCE_TAG)` (`REPL_INBOUND_SOURCE = 1` on the wire). Together with outbound `filter_loop`, this closes the two-way loop.
 

@@ -567,11 +567,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .await
       .map_err(store_error_diag)?;
     self.engine.attach_schema_validator(&mut txn);
-    self.engine.attach_txid_allocator(
-      &mut txn,
-      OrgId::new(self.identity.auth.tenant_id.get()),
-      DatabaseId::new(self.identity.auth.db_id.get()),
-    );
     if isolation.is_serializable() {
       pinned(|| self.engine.attach_ssi_snapshot_proof(&mut txn, budget))
         .await

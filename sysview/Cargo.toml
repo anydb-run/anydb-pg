@@ -1,13 +1,7 @@
 [package]
 name = "anydb_pg_sysview"
 description = "Streaming PostgreSQL 19 pg_catalog and information_schema virtual views with AST deparsing"
-keywords = [
-  "postgresql",
-  "catalog",
-  "information-schema",
-  "virtual-table",
-  "tikv"
-]
+keywords = ["postgresql", "catalog", "information-schema", "virtual-table"]
 categories = ["database"]
 version = "0.1.1"
 edition.workspace = true
@@ -36,6 +30,7 @@ bigdecimal.workspace = true
 phf = { workspace = true, features = ["macros"] }
 thiserror.workspace = true
 jiff.workspace = true
+hio_exec.workspace = true
 hio_sync.workspace = true
 civil_date.workspace = true
 

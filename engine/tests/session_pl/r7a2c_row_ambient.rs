@@ -14,7 +14,8 @@ use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_plugin_core::{PluginSet, plugin_err};
 use anydb_spi_plugin::{
-  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginVolatility,
+  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginSetBuf,
+  PluginVolatility,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use hio::MockRuntime;
@@ -33,9 +34,9 @@ fn set_abort_source(source: Option<Rc<AbortSource>>) {
   ROW_ABORT_SOURCE.with(|slot| *slot.borrow_mut() = source);
 }
 
-fn row_abort_probe(
+fn row_abort_probe<H: PluginHost + ?Sized>(
   _args: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   ROW_ABORT_SOURCE.with(|slot| {
     if let Some(source) = slot.borrow().as_ref() {
@@ -45,9 +46,9 @@ fn row_abort_probe(
   Ok(OwnedDatum::Int4(0))
 }
 
-fn row_plugin_spin(
+fn row_plugin_spin<H: PluginHost + ?Sized>(
   _args: &[Datum<'_>],
-  host: &mut dyn PluginHost,
+  host: &mut H,
 ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   ROW_ABORT_SOURCE.with(|slot| {
     if let Some(source) = slot.borrow().as_ref() {
@@ -92,11 +93,11 @@ impl PgPlugin for RowProbePlugin {
     FUNCS
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     name: &str,
     arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
+    host: &mut H,
   ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     match name {
       "row_abort_probe" => row_abort_probe(arg_li, host),
@@ -105,13 +106,14 @@ impl PgPlugin for RowProbePlugin {
     }
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> anydb_spi_plugin::PluginResult<()> {
+    Ok(())
   }
 }
 

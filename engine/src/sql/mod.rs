@@ -37,7 +37,17 @@ use core::{
 };
 use std::{borrow::Cow, rc::Rc, time::Instant};
 
-pub(crate) use anydb_base::cold_pin as pinned;
+/// Boxes lazily built sub-futures only in debug builds while polling inline
+/// with zero heap allocation in release builds.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline)]
+pub(crate) fn pinned<F, Fut>(make: F) -> hio_exec::ColdStack<Fut>
+where
+  F: FnOnce() -> Fut,
+  Fut: core::future::Future,
+{
+  hio_exec::cold_stack(make())
+}
 use anydb_base::{
   ColId, Datum, EffectiveTimeout, Oid, OidMap, OrgId, OwnedDatum, PgDiag, RoleId, SchemaId,
   SqlType, TableId, TimeoutBudget, TimeoutCfg, TimeoutKind, Tso, UserId, now_us,

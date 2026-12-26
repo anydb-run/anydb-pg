@@ -4,11 +4,12 @@
 //! cursor and family-specific paging. This module only binds the embed
 //! context, the GIN host and the parent/child descriptor fan-out.
 
-use anydb_base::{DatabaseId, RawUsageDelta, cold_stack};
+use anydb_base::{DatabaseId, RawUsageDelta};
 use anydb_cdc::SafePointRegistration;
 use anydb_ddl::{DdlExecutor, LocalWatermarkSource, SafePointReq};
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::KeyspaceSlot;
+use hio_exec::cold_stack;
 
 use super::{
   alter_col::flush_alter_table_ext,

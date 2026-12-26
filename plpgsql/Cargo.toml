@@ -22,6 +22,7 @@ anydb_pg_err.workspace = true
 anydb_sql_dialect.workspace = true
 anydb_sql_vm.workspace = true
 thiserror.workspace = true
+hio_exec.workspace = true
 pg_bytea.workspace = true
 
 [dev-dependencies]

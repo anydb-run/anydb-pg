@@ -1,6 +1,21 @@
 //! Dedicated Infra core scheduling loop.
 
+use core::future::pending;
+
+use anydb_base::Tso;
+use anydb_cdc::ChangeWatcher;
+use anydb_ddl::{GcAdvance, GcRun};
+use anydb_spi_type::EngineId;
+use anydb_usage::HOUR_MS;
+use hio_chan::TryRecvErr;
+use hio_exec::sleep;
+
 use super::*;
+use crate::{
+  cdc_feed::{advance_gc, coalesce_batch_invalidation_li},
+  cluster::{NODE_LEASE_TTL_MS, NodeSignalTx, dispatch_infra_signal_li, signal_fanout_pair},
+  instance::{GC_ADVANCE_TTL_SEC, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, infra_rpc_budget},
+};
 
 struct InfraCdcRetry<'a> {
   idle: &'a mut bool,
@@ -47,7 +62,7 @@ impl Drop for InfraFlushedGuard {
 }
 
 /// Runs the dedicated Infra core until the stop channel closes, then releases workers and closes core 0 backends.
-pub(crate) async fn infra_core<B, S, Boot, Bf, PostStop, Pfut>(
+pub(super) async fn infra_core<B, S, Boot, Bf, PostStop, Pfut>(
   cfg: &AnyDbConfig,
   input: &mut InfraInput<'_>,
   boot: &Boot,
@@ -67,11 +82,7 @@ where
   // exit) so worker backends stay live during final usage commits and tear
   // down concurrently once usage has settled.
   flushed_guard.release();
-  let post_outcome = match post_flush_stop {
-    Some(hook) => hook(0).await,
-    None => Ok(()),
-  };
-  super::merge_core_outcome(outcome, post_outcome)
+  super::finish_with_post_stop(0, outcome, post_flush_stop).await
 }
 
 async fn run_infra_core_inner<B, S, Boot, Bf>(
@@ -272,7 +283,7 @@ where
     }
     let usage_wait = collector
       .flush_in(Instant::now(), usage_interval)
-      .unwrap_or(Duration::from_millis(LOCAL_USAGE_FLUSH_INTERVAL_MS));
+      .map_or(Duration::from_millis(LOCAL_USAGE_FLUSH_INTERVAL_MS), |d| d);
     let lease_due = if lease_stamp.ms == 0 {
       now_ms
     } else {

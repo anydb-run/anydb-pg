@@ -8,14 +8,14 @@ use anydb_base::{
   TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
+use anydb_cdc::{
+  CdcOrigin, Error as CdcError, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi,
+};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplHandlerSpi, ReplMsg, ReplOutcome};
 use anydb_pg_repl::{
   ChangeBatch, Error, LsnTsoCodec, Origin, PgReplService, PgReplSink, ReplBackend, ReplConfig,
   ReplWrite, Result, SlotState, StreamSetup, StreamingMode, safe_point, service_id, slot_id,
   slot_key, snapshot_key,
-};
-use anydb_spi_sql::{
-  CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, SqlErr,
 };
 use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{
@@ -390,7 +390,7 @@ fn apply_row_failure_discards_the_half_open_transaction() {
     .block_on(async { sink.encode_batch(&failed_batch).await })
     .expect_err("delete without old_value must return Protocol error");
   assert!(
-    matches!(err, SqlErr::ReplFail(ref msg) if msg.contains("logical replication protocol failure")),
+    matches!(err, CdcError::ReplFail(ref msg) if msg.contains("logical replication protocol failure")),
     "expected ReplFail protocol error, got {err:?}"
   );
   assert_eq!(sink.queued_cnt(), 0);

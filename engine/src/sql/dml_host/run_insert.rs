@@ -1,6 +1,6 @@
 // `INSERT ... [ON CONFLICT ...] [RETURNING ...]` through `InsertExec`.
 
-use anydb_base::cold_stack;
+use hio_exec::cold_stack;
 
 use crate::sql::dml_host::host::{HostCfg, HostKind};
 

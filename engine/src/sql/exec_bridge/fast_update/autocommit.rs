@@ -3,7 +3,6 @@
 use core::cell::Cell;
 use std::time::Instant;
 
-use anydb_base::DatabaseId;
 use anydb_spi_kv::{KvStore, VersionedVal};
 use anydb_store::{IsolationLevel, SqlTxnCfg};
 use hio_sync::AbortToken;
@@ -15,7 +14,7 @@ use super::{
   prepare_optimistic_assignments,
 };
 use crate::{
-  engine::{OrgId, PRIV_SELECT, PRIV_UPDATE},
+  engine::{PRIV_SELECT, PRIV_UPDATE},
   sql::diag::store_error_diag,
 };
 
@@ -163,11 +162,6 @@ pub(crate) async fn execute_point_update_autocommit<B: KvStore + Clone + 'static
     .await
     .map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
-  ctx.engine.attach_txid_allocator(
-    &mut txn,
-    OrgId::new(ctx.auth.tenant_id.get()),
-    DatabaseId::new(ctx.auth.db_id.get()),
-  );
   txn.set_budget(ctx.budget);
   txn.set_lock_wait_ms(ctx.lock_timeout_ms);
   if fence.armed

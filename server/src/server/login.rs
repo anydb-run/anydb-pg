@@ -4,7 +4,7 @@ use core::future::Future;
 
 use anydb_pg_net::StreamCfg;
 use anydb_pg_proto::ProtocolVersion;
-use anydb_spi_tenant::{EngineLoginReq, Error as TenantErr};
+use anydb_spi_tenant::{EngineLoginReq, TenantErr};
 use anydb_spi_type::{DeadlineMs, EngineId};
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
 use hio::{Either, current_net_core, select};

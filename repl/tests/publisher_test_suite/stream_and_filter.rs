@@ -1,9 +1,9 @@
 //! Streamed CDC transactions, relation SIEVE retention and publication OID filtering.
 
 use anydb_base::{ColId, OwnedDatum, TableId};
+use anydb_cdc::OwnedMutation;
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
 use anydb_pg_repl::{ChangeBatch, PgReplStream, StreamSetup, StreamingMode};
-use anydb_spi_sql::ChangeOp;
 use hio::MockRuntime;
 
 use super::{collect_message, message_li, publisher_support::*};
@@ -28,9 +28,8 @@ fn large_transaction_streams_each_change_with_the_transaction_id() {
       cdc_event(
         100,
         10,
-        ChangeOp::Put,
+        OwnedMutation::Put(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(index))])),
         key.clone(),
-        Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(index))])),
         None,
       )
     })
@@ -112,17 +111,15 @@ fn streamed_update_with_unchanged_key_omits_the_old_tuple() {
       cdc_event(
         100,
         10,
-        ChangeOp::Put,
+        OwnedMutation::Put(insert_row.clone()),
         key.clone(),
-        Some(insert_row.clone()),
         None,
       ),
       cdc_event(
         200,
         20,
-        ChangeOp::Put,
+        OwnedMutation::Put(update_row),
         key,
-        Some(update_row),
         Some(insert_row),
       ),
     ],
@@ -174,9 +171,8 @@ fn relation_sent_sieve_retains_hot_table_across_eviction() {
     event_li.push(cdc_event(
       commit_ts,
       commit_ts - 1,
-      ChangeOp::Put,
+      OwnedMutation::Put(value),
       key,
-      Some(value),
       None,
     ));
   };
@@ -250,9 +246,8 @@ fn publication_filter_skips_unpublished_oids() {
     event_li.push(cdc_event(
       200 + u64::try_from(offset).expect("ts"),
       199,
-      ChangeOp::Put,
+      OwnedMutation::Put(value),
       key,
-      Some(value),
       None,
     ));
   }

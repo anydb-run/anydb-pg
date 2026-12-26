@@ -1,8 +1,9 @@
 //! `ReplSinkSpi` entry points over the shared `engine/cdc` batch contract.
 
-use anydb_cdc::hlc_to_tso;
+use anydb_cdc::{
+  Error as CdcError, LogicalBatch, LogicalMutation, ReplSinkSpi, Result as CdcResult, hlc_to_tso,
+};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
-use anydb_spi_sql::{LogicalBatch, LogicalMutation, ReplSinkSpi, SqlErr, SqlResult};
 use anydb_spi_type::{CommitTs, EngineId};
 use hio_sync::AbortToken;
 
@@ -59,22 +60,22 @@ impl<B: ReplBackend + 'static> ReplSinkSpi for PgReplSink<B> {
   where
     B: 'a;
 
-  async fn encode_batch<'b>(
-    &mut self,
+  async fn encode_batch<'a, 'b>(
+    &'a mut self,
     batch: &'b LogicalBatch<'b>,
-  ) -> SqlResult<Option<Vec<Vec<u8>>>> {
+  ) -> CdcResult<Option<Vec<Vec<u8>>>> {
     self
       .encode_batch_abortable(batch, None)
       .await
-      .map_err(SqlErr::from)
+      .map_err(CdcError::from)
   }
 
-  async fn ack_watermark(&mut self, confirmed_ts: CommitTs) -> SqlResult<()> {
+  async fn ack_watermark(&mut self, confirmed_ts: CommitTs) -> CdcResult<()> {
     let ts_u64 = hlc_to_tso(confirmed_ts.get())
-      .map_err(|err| SqlErr::from(Error::Protocol(err.to_string())))?
+      .map_err(|err| CdcError::from(Error::Protocol(err.to_string())))?
       .get();
     let flush_lsn = LsnTsoCodec::commit_lsn(ts_u64);
-    self.confirm(flush_lsn).await.map_err(SqlErr::from)
+    self.confirm(flush_lsn).await.map_err(CdcError::from)
   }
 }
 

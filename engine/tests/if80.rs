@@ -12,7 +12,7 @@ use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest,
-  PluginScalarDispatch,
+  PluginScalarDispatch, PluginSetBuf, ScalarPluginFnPtr,
 };
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 use hio_sync::{AbortSource, AbortToken};
@@ -52,9 +52,9 @@ pub(crate) fn reset_probe_counters() {
   V2_DYN_CALLS.with(|c| c.set(0));
 }
 
-fn scalar_fixed_sum(
+fn scalar_fixed_sum<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   PTR_FIXED_CALLS.with(|c| c.set(c.get() + 1));
   let a = match arg_li.first() {
@@ -70,9 +70,9 @@ fn scalar_fixed_sum(
   Ok(OwnedDatum::Int8(a + b))
 }
 
-fn scalar_text_probe(
+fn scalar_text_probe<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   PTR_TEXT_CALLS.with(|c| c.set(c.get() + 1));
   let Some(Datum::Text(lhs)) = arg_li.first() else {
@@ -85,9 +85,9 @@ fn scalar_text_probe(
   Ok(OwnedDatum::Bool(lhs == rhs))
 }
 
-fn scalar_bytea_probe(
+fn scalar_bytea_probe<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   PTR_BYTEA_CALLS.with(|c| c.set(c.get() + 1));
   let Some(Datum::Bytea(raw)) = arg_li.first() else {
@@ -98,9 +98,9 @@ fn scalar_bytea_probe(
   Ok(OwnedDatum::Int8(len))
 }
 
-fn scalar_overload_1(
+fn scalar_overload_1<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   PTR_OVERLOAD_1_CALLS.with(|c| c.set(c.get() + 1));
   let Some(Datum::Text(txt)) = arg_li.first() else {
@@ -111,9 +111,9 @@ fn scalar_overload_1(
   ))
 }
 
-fn scalar_overload_2(
+fn scalar_overload_2<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   PTR_OVERLOAD_2_CALLS.with(|c| c.set(c.get() + 1));
   let Some(Datum::Text(a)) = arg_li.first() else {
@@ -127,9 +127,9 @@ fn scalar_overload_2(
   ))
 }
 
-fn scalar_strict_abort_check(
+fn scalar_strict_abort_check<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  host: &mut dyn PluginHost,
+  host: &mut H,
 ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   if host.is_aborted() {
     return Err(PluginErr::Aborted);
@@ -183,40 +183,41 @@ impl PgPlugin for If80ProbePlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    const PTR_LI: &[anydb_spi_plugin::ScalarPluginFnPtr] = &[
-      scalar_fixed_sum,
-      scalar_text_probe,
-      scalar_bytea_probe,
-      scalar_overload_1,
-      scalar_overload_2,
-      scalar_strict_abort_check,
+    const PTR_LI: [ScalarPluginFnPtr; 6] = [
+      |a, h| scalar_fixed_sum(a, h),
+      |a, h| scalar_text_probe(a, h),
+      |a, h| scalar_bytea_probe(a, h),
+      |a, h| scalar_overload_1(a, h),
+      |a, h| scalar_overload_2(a, h),
+      |a, h| scalar_strict_abort_check(a, h),
     ];
     PTR_LI.get(func_idx).copied().map(PluginScalarDispatch::Ptr)
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
     _arg_li: &[Datum<'_>],
-    _host: &mut dyn PluginHost,
+    _host: &mut H,
   ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     DYN_PROBE_CALLS.with(|c| c.set(c.get() + 1));
     Err(PluginErr::diag("XX000", "unexpected dynamic fallback call"))
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> anydb_spi_plugin::PluginResult<()> {
+    Ok(())
   }
 }
 
-fn scalar_fixed_sum_v2(
+fn scalar_fixed_sum_v2<H: PluginHost + ?Sized>(
   arg_li: &[Datum<'_>],
-  _host: &mut dyn PluginHost,
+  _host: &mut H,
 ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   V2_PTR_CALLS.with(|c| c.set(c.get() + 1));
   let a = match arg_li.first() {
@@ -256,29 +257,30 @@ impl PgPlugin for If80V2StaticPlugin {
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
     if func_idx == 0 {
-      Some(PluginScalarDispatch::Ptr(scalar_fixed_sum_v2))
+      Some(PluginScalarDispatch::Ptr(|a, h| scalar_fixed_sum_v2(a, h)))
     } else {
       None
     }
   }
 
-  fn invoke_scalar(
+  fn invoke_scalar<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
     _arg_li: &[Datum<'_>],
-    _host: &mut dyn PluginHost,
+    _host: &mut H,
   ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     V2_DYN_CALLS.with(|c| c.set(c.get() + 1));
     Err(PluginErr::diag("XX000", "unexpected dynamic v2 fallback"))
   }
 
-  fn invoke_set(
+  fn invoke_set<H: PluginHost + ?Sized>(
     &self,
     _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
+    _arg_li: &[Datum<'_>],
+    _host: &mut H,
+    _out: &mut PluginSetBuf,
+  ) -> anydb_spi_plugin::PluginResult<()> {
+    Ok(())
   }
 }
 

@@ -9,7 +9,7 @@ use anydb_pg_engine::{
   auth::try_auth_lookup,
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error, TenantDestroySpi};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, TenantDestroySpi, TenantErr as Error};
 use anydb_spi_type::{EngineId, TenantId};
 use hio::MockRuntime;
 use hio_sync::AbortSource;

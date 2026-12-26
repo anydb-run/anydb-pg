@@ -25,7 +25,7 @@ use anydb_rel_sys::{CronDbCmdPayload, CronWireAction, CronWorkerFnPayload};
 use anydb_spi_kv::KvStore;
 use anydb_spi_plugin::{
   PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginResult, PluginScope,
-  PluginSqlResult,
+  PluginSetBuf, PluginSqlResult,
 };
 use anydb_spi_type::{
   DatabaseId as SpiDatabaseId, Datum as SpiDatum, OwnedDatum as SpiOwnedDatum, TenantId,
@@ -39,17 +39,11 @@ use super::scalar_cache::{TrgmCacheCtx, prewarm_trgm_thresh_slot, resolve_trgm_t
 use super::{
   GucUpdateLi,
   scalar_cache::{
-    CachedScalarDispatch, INLINE_SCALAR_ARG_CAP, NumericSpan, ScalarTargetCache,
-    resolve_or_cache_scalar,
+    CachedScalarDispatch, NumericSpan, ScalarTargetCache, drain_set_buf_rows,
+    resolve_or_cache_scalar, with_borrowed_spi_args,
   },
 };
-use crate::{
-  engine::EngineCtx,
-  pl_host::SpiCache,
-  static_rel::{
-    base_to_spi_datum, encode_base_numerics, fill_borrowed_spi_args, spi_to_base_datum,
-  },
-};
+use crate::{engine::EngineCtx, pl_host::SpiCache, static_rel::spi_to_base_datum};
 
 /// Engine handles a query-scoped provider needs for distributed waits.
 ///
@@ -121,7 +115,7 @@ pub(crate) struct PgExecProvider<B: KvStore + Clone + 'static, A, Q> {
   plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
   scalar_cache: RefCell<ScalarTargetCache>,
   guc_epoch: Cell<u64>,
-  spi_args_buf: RefCell<Vec<SpiOwnedDatum>>,
+  set_buf: RefCell<PluginSetBuf>,
   numeric_scratch: RefCell<Vec<u8>>,
   numeric_span_scratch: RefCell<Vec<NumericSpan>>,
 }
@@ -153,7 +147,7 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
       plugin_reg: None,
       scalar_cache: RefCell::new(ScalarTargetCache::default()),
       guc_epoch: Cell::new(0),
-      spi_args_buf: RefCell::new(Vec::new()),
+      set_buf: RefCell::new(PluginSetBuf::new()),
       numeric_scratch: RefCell::new(Vec::new()),
       numeric_span_scratch: RefCell::new(Vec::new()),
     }
@@ -510,47 +504,14 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
     let Some(target) = self.resolve_cached_scalar(name, arg_li.len(), scope) else {
       return self.inner.eval_builtin(name, arg_li);
     };
-    let has_numeric = arg_li
-      .iter()
-      .any(|datum| matches!(datum, OwnedDatum::Numeric(_)));
-    let mut num_buf = if has_numeric {
-      let mut buf = take(&mut *self.numeric_scratch.borrow_mut());
-      let mut spans = take(&mut *self.numeric_span_scratch.borrow_mut());
-      encode_base_numerics(arg_li, &mut buf, &mut spans);
-      Some((buf, spans))
-    } else {
-      None
-    };
-    let (numeric_slice, span_slice): (&[u8], &[NumericSpan]) = match num_buf.as_ref() {
-      Some((buf, spans)) => (buf.as_slice(), spans.as_slice()),
-      None => (&[], &[]),
-    };
-
-    let outcome = if arg_li.len() <= INLINE_SCALAR_ARG_CAP {
-      let mut stack_args = [SpiDatum::Null; INLINE_SCALAR_ARG_CAP];
-      let borrowed = &mut stack_args[..arg_li.len()];
-      fill_borrowed_spi_args(arg_li, borrowed, numeric_slice, span_slice);
-      self.invoke_cached_target(&target, borrowed, scope)
-    } else {
-      let mut heap_args = vec![SpiDatum::Null; arg_li.len()];
-      fill_borrowed_spi_args(arg_li, &mut heap_args, numeric_slice, span_slice);
-      self.invoke_cached_target(&target, &heap_args, scope)
-    };
-
-    if let Some((mut buf, mut spans)) = num_buf.take() {
-      buf.clear();
-      spans.clear();
-      let mut buf_slot = self.numeric_scratch.borrow_mut();
-      if buf.capacity() > buf_slot.capacity() {
-        *buf_slot = buf;
-      }
-      let mut span_slot = self.numeric_span_scratch.borrow_mut();
-      if spans.capacity() > span_slot.capacity() {
-        *span_slot = spans;
-      }
-    }
-
-    outcome.map(spi_to_base_datum).map_err(plugin_err_to_exec)
+    with_borrowed_spi_args(
+      &self.numeric_scratch,
+      &self.numeric_span_scratch,
+      arg_li,
+      |borrowed| self.invoke_cached_target(&target, borrowed, scope),
+    )
+    .map(spi_to_base_datum)
+    .map_err(plugin_err_to_exec)
   }
 
   fn eval_plugin_set(
@@ -571,29 +532,29 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
         "extension set-returning functions require a plugin host",
       ));
     };
-    let mut spi_args = take(&mut *self.spi_args_buf.borrow_mut());
-    spi_args.clear();
-    spi_args.extend(arg_li.iter().cloned().map(base_to_spi_datum));
+    let mut set_buf = take(&mut *self.set_buf.borrow_mut());
     let mut host = ExecPluginHost {
       provider: self,
       scope,
     };
-    let res = core_def
-      .handler
-      .call_set(name, &spi_args, &mut host)
-      .map_err(plugin_err_to_exec);
-    spi_args.clear();
-    let mut slot = self.spi_args_buf.borrow_mut();
-    if spi_args.capacity() > slot.capacity() {
-      *slot = spi_args;
+    let res = with_borrowed_spi_args(
+      &self.numeric_scratch,
+      &self.numeric_span_scratch,
+      arg_li,
+      |borrowed| {
+        core_def
+          .handler
+          .call_set(name, borrowed, &mut host, &mut set_buf)
+          .map_err(plugin_err_to_exec)
+      },
+    );
+    let out = res.map(|()| drain_set_buf_rows(&mut set_buf));
+    set_buf.clear();
+    let mut slot = self.set_buf.borrow_mut();
+    if set_buf.cell_li.capacity() > slot.cell_li.capacity() {
+      *slot = set_buf;
     }
-    let rows = res?;
-    Ok(
-      rows
-        .into_iter()
-        .map(|row| row.into_iter().map(spi_to_base_datum).collect())
-        .collect(),
-    )
+    out
   }
 
   fn sync_plugin_guc(&self, name: &str, value: &str) {
@@ -635,7 +596,7 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
   fn refill_sequence(&self) -> impl Future<Output = anydb_exec::Result<()>> {
     let refill = &self.sequence_refill;
     async move {
-      anydb_base::cold_stack(refill.refill())
+      hio_exec::cold_stack(refill.refill())
         .await
         .map_err(to_exec_error)
     }

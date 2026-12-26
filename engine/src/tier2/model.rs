@@ -332,7 +332,7 @@ impl SqlRoutine {
         arg_ty_li,
         ret_ty,
         out_col_li,
-        Rc::new(|_, _| Ok(Vec::new())),
+        Rc::new(|_, _, _| Ok(())),
       )
     } else {
       CorePluginFuncDef::scalar(

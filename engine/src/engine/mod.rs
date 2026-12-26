@@ -29,11 +29,7 @@ mod tso;
 mod util;
 
 use core::cell::{Cell, RefCell};
-use std::{
-  collections::BTreeMap,
-  rc::{Rc, Weak},
-  time::Instant,
-};
+use std::{collections::BTreeMap, rc::Rc, time::Instant};
 
 pub(crate) use acl::PgAclState;
 pub(crate) use acl_types::{
@@ -56,7 +52,7 @@ use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
   DatabaseMeta, EnumTypeMeta, Error as CatalogError, FIRST_USER_OID, IndexMeta, MeshLockWake,
   MetaKind, OrgPolicy, RenameDatabaseReq, ReplicaIdentity, SchemaFence, SchemaValidator,
-  TableExtList, TableMeta, TxIdAllocator,
+  TableExtList, TableMeta,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask, SafePointSet};
 use anydb_exec::{AutoIdCache, parallel::ParallelClient};

@@ -10,7 +10,7 @@ use anydb_base::{OrgId, RoleId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EngineCtx, PgOrgAuth, PgRoleRecord};
 use anydb_pg_proto::AuthLookup;
-use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, Error};
+use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, TenantErr as Error};
 use anydb_spi_type::{DeadlineMs, EngineId};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -22,7 +22,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 async fn lookup(
   auth: &PgOrgAuth<ScopedMemKvStore>,
   req: &EngineLoginReq<'_>,
-) -> Result<AuthLookup, anydb_spi_tenant::Error> {
+) -> Result<AuthLookup, anydb_spi_tenant::TenantErr> {
   let abort = AbortSource::new();
   let token = abort.token();
   auth.resolve_auth(req, None, &token).await
