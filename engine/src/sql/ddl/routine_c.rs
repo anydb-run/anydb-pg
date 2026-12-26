@@ -130,10 +130,7 @@ pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
     DatabaseId::new(auth.db_id.get()),
     &persisted.name,
   );
-  let scope = engine.plugin_scope(
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-  );
+  let scope = engine.plugin_scope_for_tenant(auth.tenant_id, DatabaseId::new(auth.db_id.get()));
   let prev_func = prev_c_func.as_ref().and_then(|record| {
     engine
       .plugin

@@ -16,7 +16,7 @@ use anydb_catalog::{
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, Error as EngineError, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, Error as EngineError, auth::try_auth_lookup,
   engine::DEFAULT_SCHEMA_ID,
 };
 use anydb_pg_proto::SqlSessionSpi;
@@ -116,7 +116,9 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
       exec(
         &mut session,
@@ -153,7 +155,7 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       assert!(
         matches!(
           err,
-          EngineError::Config(ref msg) if msg.contains("invalid extension payload tag")
+          EngineError::Config(ref msg) if msg.contains("corrupt extension payload")
         ),
         "expected Config error for legacy v1 ACL, got {err:?}"
       );
@@ -171,7 +173,9 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
       exec(
         &mut session,
@@ -222,7 +226,7 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       assert!(
         matches!(
           err,
-          EngineError::Config(ref msg) if msg.contains("invalid opt u32 tag")
+          EngineError::Config(ref msg) if msg.contains("corrupt table extension payload")
         ),
         "expected Config error for truncated table extension, got {err:?}"
       );
@@ -263,7 +267,7 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       assert!(
         matches!(
           err,
-          EngineError::Config(ref msg) if msg.contains("invalid opt u64 tag")
+          EngineError::Config(ref msg) if msg.contains("corrupt extension payload")
         ),
         "expected Config error for legacy routine payload, got {err:?}"
       );
@@ -306,7 +310,7 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       assert!(
         matches!(
           err,
-          EngineError::Config(ref msg) if msg.contains("invalid opt u64 tag")
+          EngineError::Config(ref msg) if msg.contains("corrupt extension payload")
         ),
         "expected Config error for legacy role-default payload, got {err:?}"
       );
@@ -330,7 +334,9 @@ fn r9p12b_rename_preserves_quoted_case_and_deletes_stale_name_key() -> TestResul
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec(&mut session, "CREATE TABLE \"Foo\" (id int8 PRIMARY KEY)").await?;
     let table_id = engine
@@ -446,7 +452,9 @@ fn r9p12b_rename_rejects_corrupt_old_descriptor() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec(&mut session, "CREATE TABLE corrupt_t (id int8 PRIMARY KEY)").await?;
     let table_id = engine

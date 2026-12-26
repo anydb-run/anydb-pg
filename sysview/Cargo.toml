@@ -37,6 +37,7 @@ phf = { workspace = true, features = ["macros"] }
 thiserror.workspace = true
 jiff.workspace = true
 hio_sync.workspace = true
+civil_date.workspace = true
 
 [dev-dependencies]
 anydb_pg_binder.workspace = true

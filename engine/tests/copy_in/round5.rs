@@ -87,7 +87,8 @@ async fn run_snapshot_case() -> TestResult {
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org.clone(), database.clone(), role.clone())
+  let auth = try_auth_lookup(org.clone(), database.clone(), role.clone())
+    .expect("auth lookup requires non-zero tenant and role ids")
     .identity
     .clone();
   let mut copier = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());

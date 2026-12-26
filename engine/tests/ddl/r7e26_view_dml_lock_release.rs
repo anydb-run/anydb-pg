@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use ddl_error::run_err;
 use ddl_query::run;
 use hio::MockRuntime;
@@ -74,7 +74,10 @@ fn view_instead_of_autocommit_releases_table_locks() -> TestResult {
     let (org, db, role) = core_a
       .seed("r7e26_org", "r7e26_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity.clone();
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut s1 = EmbedSqlSession::new(Rc::clone(&core_a), auth.clone());
     let mut s2 = EmbedSqlSession::new(core_b, auth);
 

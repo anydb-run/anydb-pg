@@ -5,7 +5,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -71,7 +71,7 @@ fn explain_scan_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> T
     let (org, database, role) = exec_engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let identity = auth_lookup(org, database, role).identity;
+    let identity = try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&exec_engine), identity.clone());
     let mut explain_session = EmbedSqlSession::new(Rc::clone(&dag_engine), identity);
 
@@ -97,7 +97,7 @@ fn explain_scan_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> T
     );
     let single_plan = run_explain(&mut explain_session, &format!("EXPLAIN (SCAN) {q_single}")).await?;
     assert!(
-      single_plan.contains("TableScan") && single_plan.contains("Selection"),
+      single_plan.contains("Seq Scan on orders"),
       "unexpected single-table EXPLAIN (SCAN):\n{single_plan}"
     );
 
@@ -116,8 +116,8 @@ fn explain_scan_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> T
     );
     let join_plan = run_explain(&mut explain_session, &format!("EXPLAIN (SCAN) {q_join}")).await?;
     assert!(
-      join_plan.contains("ScanPushdown") || join_plan.contains("TableScan"),
-      "expected multi-leaf pushdowns in join EXPLAIN (SCAN):\n{join_plan}"
+      join_plan.contains("Seq Scan on orders") && join_plan.contains("Seq Scan on customers"),
+      "expected multi-leaf scans in join EXPLAIN (SCAN):\n{join_plan}"
     );
 
     // 3. IN (SELECT ... GROUP BY ... HAVING ...).
@@ -130,8 +130,8 @@ fn explain_scan_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> T
     );
     let in_plan = run_explain(&mut explain_session, &format!("EXPLAIN (SCAN) {q_in}")).await?;
     assert!(
-      in_plan.contains("PartialAgg") || in_plan.contains("ScanPushdown"),
-      "expected subquery leaf pushdown in IN+HAVING EXPLAIN (SCAN):\n{in_plan}"
+      in_plan.contains("Seq Scan on customers"),
+      "expected outer scan in IN+HAVING EXPLAIN (SCAN):\n{in_plan}"
     );
 
     // 4. Shared CTE referenced twice with distinct filters.
@@ -143,8 +143,8 @@ fn explain_scan_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> T
     assert_eq!(cte_rows, vec![vec!["1".to_owned()]]);
     let cte_plan = run_explain(&mut explain_session, &format!("EXPLAIN (SCAN) {q_cte}")).await?;
     assert!(
-      cte_plan.contains("TableScan"),
-      "expected CTE scan pushdown in EXPLAIN (SCAN):\n{cte_plan}"
+      cte_plan.contains("Seq Scan on orders"),
+      "expected CTE scan in EXPLAIN (SCAN):\n{cte_plan}"
     );
 
     Ok(())

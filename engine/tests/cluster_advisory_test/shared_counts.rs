@@ -14,7 +14,9 @@ fn same_core_sessions_hold_shared_locks_independently() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut first = session_for(&engine, auth.clone());
       let mut second = session_for(&engine, auth.clone());
       let mut probe = session_for(&engine, auth);
@@ -58,7 +60,9 @@ fn same_core_concurrent_exclusive_requests_grant_exactly_one() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut first = session_for(&engine, auth.clone());
       let mut second = session_for(&engine, auth);
       let left = async { query_text(&mut first, "SELECT pg_try_advisory_lock(51)").await };
@@ -103,7 +107,9 @@ fn same_core_concurrent_shared_and_exclusive_requests_exclude() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut shared_sess = session_for(&engine, auth.clone());
       let mut excl_sess = session_for(&engine, auth);
       let shared =
@@ -147,7 +153,9 @@ fn one_session_mixes_exclusive_and_shared_counts() -> TestResult {
       let (org, db, role) = engine
         .seed("mixed_t", "mixed_db", "mixed_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut holder = session_for(&engine, auth.clone());
       let mut probe = session_for(&engine, auth);
       exec(&mut holder, "SELECT pg_advisory_lock(41)").await?;

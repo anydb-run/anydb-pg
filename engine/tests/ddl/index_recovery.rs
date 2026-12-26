@@ -26,7 +26,7 @@ use anydb_pg_engine::run_topology_unpinned_with_boot as run_test_topology;
 use anydb_pg_engine::run_topology_with_boot as run_test_topology;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, TopologyRuntime,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
 };
 use anydb_plugin_core::PluginSet;
@@ -109,7 +109,10 @@ async fn setup() -> Result<Ctx, Box<dyn error::Error>> {
     .map_err(|err| format!("seed: {err}"))?;
   let org_id = OrgId::new(org.tenant_id);
   let db_id = database.db_id;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
   run(
     &mut session,

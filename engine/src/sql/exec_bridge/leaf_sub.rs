@@ -2,7 +2,9 @@
 
 use std::rc::Rc;
 
+use anydb_expr::ParamValue;
 use anydb_pg_sysview::{CatalogKind, RelSource, RelationSpec};
+use anydb_plan::opt::keyrange::prune_scan_with_params;
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::TableId as SpiTableId;
 
@@ -29,29 +31,6 @@ pub(super) fn build_sub_leaf<B: KvStore + Clone + 'static>(
   let sys_host = cfg.sys_host;
   let engine_rc = cfg.engine_rc;
   let static_scans = cfg.static_scans;
-  // Route sub-plan scans through the unified `PushdownSplitter` pipeline
-  // so key ranges and pushdown decisions match top-level execution.
-  let mut pushdown_map: HashMap<PlanId, PushdownPlan> = HashMap::new();
-  {
-    let plan_ref = PlanIr::as_ref(&plan_for_leaf);
-    if let Ok(leaf_li) = PushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
-      .split_all_leaves_with(plan_for_leaf.root(), |leaf| {
-        splitter_ctx::build_splitter_ctx_from_lookup(
-          &plan_ref,
-          leaf,
-          &param_owned,
-          false,
-          |table_id| table_map.get(&table_id).cloned(),
-        )
-      })
-    {
-      for leaf in leaf_li {
-        if let Some(scan_id) = leaf.plan.scan_plan_id {
-          pushdown_map.insert(scan_id, leaf.plan);
-        }
-      }
-    }
-  }
   Rc::new(RefCell::new(move |plan: &PlanRef<'_>, id: PlanId| {
     let Some(node) = plan.node(id) else {
       return Ok(None);
@@ -108,10 +87,14 @@ pub(super) fn build_sub_leaf<B: KvStore + Clone + 'static>(
         let store = TableStore::new(meta.clone(), handle).map_err(ExecError::from)?;
         let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection.clone(), out_ty)
           .with_sys_col_li(scan.sys_col_li.clone());
-        if let Some(pushdown) = pushdown_map.get(&id)
-          && let Some(range_li) = pushdown_handle_range_li(&meta, &pushdown.range_li)
-        {
-          table_scan = table_scan.with_range_li(range_li);
+        if let Some(key_slot) = scan.key_slot {
+          let param_val_li: Vec<Option<ParamValue<'_>>> =
+            param_owned.iter().map(owned_datum_to_param).collect();
+          if let Ok(pruned) = prune_scan_with_params(plan, scan.filter, key_slot, &param_val_li)
+            && let Some(range_li) = handle_range_li(&meta, &pruned.range_li)
+          {
+            table_scan = table_scan.with_range_li(range_li);
+          }
         }
         if let Some(used_slot_li) = compute_scan_used_slot_li(
           plan,
@@ -155,9 +138,30 @@ pub(super) fn build_sub_leaf<B: KvStore + Clone + 'static>(
 /// Half-open base-table handle boundaries passed to `TableScanExec::with_range_li`.
 type HandleRangeLi = Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>;
 
-/// Converts splitter range bounds into base-table handle spans accepted by
+/// Converts one bound statement parameter datum for `prune_scan_with_params`.
+fn owned_datum_to_param(datum: &OwnedDatum) -> Option<ParamValue<'_>> {
+  match datum {
+    OwnedDatum::Bool(v) => Some(ParamValue::Bool(*v)),
+    OwnedDatum::Int1(v) => Some(ParamValue::Int(i64::from(*v))),
+    OwnedDatum::Int2(v) => Some(ParamValue::Int(i64::from(*v))),
+    OwnedDatum::Int4(v) => Some(ParamValue::Int(i64::from(*v))),
+    OwnedDatum::Int8(v) => Some(ParamValue::Int(*v)),
+    OwnedDatum::Uint1(v) => Some(ParamValue::Uint(u64::from(*v))),
+    OwnedDatum::Uint2(v) => Some(ParamValue::Uint(u64::from(*v))),
+    OwnedDatum::Uint4(v) => Some(ParamValue::Uint(u64::from(*v))),
+    OwnedDatum::Uint8(v) => Some(ParamValue::Uint(*v)),
+    OwnedDatum::Oid(v) => Some(ParamValue::Uint(u64::from(*v))),
+    OwnedDatum::Float4(v) => Some(ParamValue::Float(f64::from(*v).to_bits())),
+    OwnedDatum::Float8(v) => Some(ParamValue::Float(v.to_bits())),
+    OwnedDatum::Text(s) => Some(ParamValue::Text(s.as_str())),
+    OwnedDatum::Bytea(b) => Some(ParamValue::Bytea(b.as_slice())),
+    _ => None,
+  }
+}
+
+/// Converts pruned key ranges into base-table handle spans accepted by
 /// `TableScanExec::with_range_li`.
-fn pushdown_handle_range_li(meta: &TableMeta, range_li: &[KeyRange]) -> Option<HandleRangeLi> {
+fn handle_range_li(meta: &TableMeta, range_li: &[KeyRange]) -> Option<HandleRangeLi> {
   if range_li.is_empty() {
     return None;
   }

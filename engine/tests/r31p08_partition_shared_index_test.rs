@@ -10,7 +10,8 @@ use anydb_index::{HANDLE_TAG, KvHnsw};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_partition::PartitionHost;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, partition_host::EmbedPartitionHost,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup,
+  partition_host::EmbedPartitionHost,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -94,7 +95,7 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, role).identity);
+      EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity);
     exec_sql(&mut session, "CREATE EXTENSION vector").await?;
     exec_sql(
       &mut session,
@@ -344,7 +345,7 @@ fn detach_purge_keeps_sibling_with_same_implicit_handle() -> TestResult {
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, role).identity);
+      EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity);
     exec_sql(
       &mut session,
       "CREATE TABLE p08s (id int, k int, body text) PARTITION BY RANGE (k)",
@@ -397,7 +398,9 @@ fn detach_purge_pages_large_children_and_keeps_sibling_rows() -> TestResult {
       .await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, database, role).identity,
+      try_auth_lookup(org, database, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_sql(
       &mut session,
@@ -464,7 +467,9 @@ fn child_truncate_pages_large_target_and_keeps_sibling_rows() -> TestResult {
       .await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, database, role).identity,
+      try_auth_lookup(org, database, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_sql(
       &mut session,
@@ -526,7 +531,9 @@ fn detach_purge_pages_large_hnsw_children_and_keeps_sibling_rows() -> TestResult
       .await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), database.clone(), role).identity,
+      try_auth_lookup(org.clone(), database.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_sql(&mut session, "CREATE EXTENSION vector").await?;
     exec_sql(

@@ -3,7 +3,7 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
 use hio::MockRuntime;
@@ -31,7 +31,9 @@ fn pg2_02_extended_dml_cte_deferred_trigger_fires_and_does_not_leak() -> TestRes
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new().token();
@@ -167,7 +169,7 @@ fn pg2_02_streaming_portal_enforces_work_mem_and_streams_large_result() -> TestR
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new().token();

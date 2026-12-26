@@ -3,7 +3,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
 use anydb_spi_plugin::{
   PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
@@ -89,7 +89,10 @@ fn portal_stream_errors_and_extension_spi_keep_txn_clean() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(engine, auth);
     let token = AbortSource::new().token();
 
@@ -259,7 +262,10 @@ fn zero_max_row_means_unlimited_not_empty() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(engine, auth);
     sql(
       session
@@ -312,7 +318,10 @@ fn command_after_select_does_not_reuse_columns() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(engine, auth);
     let abort = AbortSource::new();
     let token = abort.token();
@@ -345,7 +354,7 @@ fn portal_streams_incrementally_and_sync_respects_explicit_txn() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
     let mut session = EmbedSqlSession::new(engine, auth);
     let abort = AbortSource::new();
     let token = abort.token();
@@ -467,7 +476,10 @@ fn unnamed_portal_recycles_across_sync_and_stays_inactive() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(engine, auth);
     let abort = AbortSource::new();
     let token = abort.token();
@@ -583,7 +595,10 @@ fn extended_update_weak_lock_and_conflict() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut s2 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let abort = AbortSource::new();

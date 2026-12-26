@@ -1,5 +1,7 @@
 //! Transaction-local `SET LOCAL` lifetime.
 
+use std::time::{Duration, Instant};
+
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
@@ -166,6 +168,178 @@ fn custom_value(eval: &mut SysFuncEval<'_, SnapshotSource>, name: &str) -> Optio
     OwnedDatum::Null => None,
     other => panic!("custom setting is not text: {other:?}"),
   }
+}
+
+fn custom_reset_config(eval: &mut SysFuncEval<'_, SnapshotSource>, name: &str, local: bool) {
+  eval
+    .eval(
+      "set_config",
+      &[text(name), OwnedDatum::Null, OwnedDatum::Bool(local)],
+    )
+    .expect("set_config reset");
+}
+
+fn pg_settings_row_li(ctx: &SysContext, source: &SnapshotSource) -> Vec<(String, String)> {
+  let settings_spec = relation_in("pg_catalog", "pg_settings").expect("pg_settings");
+  VirtualSysTableScan::new(settings_spec, source, ctx, Lookup::none())
+    .collect()
+    .into_iter()
+    .map(|row| match (&row[0], &row[1]) {
+      (OwnedDatum::Text(name), OwnedDatum::Text(value)) => (name.to_string(), value.to_string()),
+      _ => panic!("pg_settings rows must be text pairs"),
+    })
+    .collect()
+}
+
+fn show_all_settings_line_li(eval: &mut SysFuncEval<'_, SnapshotSource>) -> Vec<String> {
+  match eval
+    .eval("pg_show_all_settings", &[])
+    .expect("pg_show_all_settings")
+  {
+    OwnedDatum::Text(value) => value.lines().map(|line| line.to_string()).collect(),
+    other => panic!("pg_show_all_settings is not text: {other:?}"),
+  }
+}
+
+fn assert_row_li_strictly_sorted(row_li: &[(String, String)]) {
+  for pair in row_li.windows(2) {
+    assert!(
+      pair[0].0 < pair[1].0,
+      "rows must be strictly ordered and unique: {} vs {}",
+      pair[0].0,
+      pair[1].0
+    );
+  }
+}
+
+/// Times `iterations` full GUC renders (`pg_show_all_settings` -> `render()`).
+///
+/// A render must only walk the surviving overlay, so the batch cost stays
+/// proportional to the settings that currently exist instead of the keys the
+/// session has set and reset over its lifetime.
+fn render_batch(eval: &mut SysFuncEval<'_, SnapshotSource>, iterations: u32) -> Duration {
+  let started = Instant::now();
+  for _ in 0..iterations {
+    eval
+      .eval("pg_show_all_settings", &[])
+      .expect("pg_show_all_settings");
+  }
+  started.elapsed()
+}
+
+#[test]
+fn repeated_session_set_and_reset_cycles_keep_no_dead_keys() {
+  let (source, ctx) = setup();
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  let baseline_row_li = pg_settings_row_li(&ctx, &source);
+  let baseline_line_li = show_all_settings_line_li(&mut eval);
+  let baseline_render_li = render_batch(&mut eval, 1024);
+
+  for i in 0..100_000_u32 {
+    let name = format!("custom.req_{i:06}");
+    custom_set_config(&mut eval, &name, "v", false);
+    custom_reset_config(&mut eval, &name, false);
+  }
+
+  // The reset keys left the overlay, so rendering 1024 times must stay close to
+  // the baseline cost rather than scanning 100000 dead entries per call.
+  let after_render_li = render_batch(&mut eval, 1024);
+  let render_budget = baseline_render_li
+    .saturating_mul(20)
+    .saturating_add(Duration::from_secs(2));
+  assert!(
+    after_render_li < render_budget,
+    "resetting 100000 custom keys must keep every render bounded: baseline {baseline_render_li:?}, after {after_render_li:?}"
+  );
+
+  assert_eq!(custom_value(&mut eval, "custom.req_000000"), None);
+  assert_eq!(custom_value(&mut eval, "custom.req_099999"), None);
+
+  let row_li = pg_settings_row_li(&ctx, &source);
+  assert!(
+    row_li
+      .iter()
+      .all(|(name, _)| !name.starts_with("custom.req_")),
+    "resetting a custom key must remove it from pg_settings"
+  );
+  assert_eq!(
+    row_li, baseline_row_li,
+    "a set plus reset cycle must leave the overlay identical to a fresh session"
+  );
+
+  let line_li = show_all_settings_line_li(&mut eval);
+  assert_eq!(
+    line_li, baseline_line_li,
+    "pg_show_all_settings must stay bounded and sorted after 100000 set/reset cycles"
+  );
+}
+
+#[test]
+fn session_set_override_of_local_keys_leaves_only_live_keys() {
+  let (source, ctx) = setup();
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  let baseline_len = pg_settings_row_li(&ctx, &source).len();
+  let baseline_line_len = show_all_settings_line_li(&mut eval).len();
+
+  for i in 0..100_000_u32 {
+    let name = format!("custom.swap_{i:06}");
+    custom_set_config(&mut eval, &name, "local-value", true);
+    if i % 2 == 0 {
+      // `SET LOCAL ... DEFAULT` on a custom key without a default, then a
+      // session SET overrides the pending local reset as well.
+      custom_reset_config(&mut eval, &name, true);
+    }
+    custom_set_config(&mut eval, &name, "session-value", false);
+  }
+
+  let row_li = pg_settings_row_li(&ctx, &source);
+  assert_eq!(
+    row_li.len(),
+    baseline_len + 100_000,
+    "every overridden key must appear exactly once"
+  );
+  assert_row_li_strictly_sorted(&row_li);
+  let mut swap_seen = 0_usize;
+  for (name, value) in &row_li {
+    if name.starts_with("custom.swap_") {
+      assert_eq!(
+        value, "session-value",
+        "session SET must win over the local overlay for {name}"
+      );
+      swap_seen += 1;
+    }
+  }
+  assert_eq!(swap_seen, 100_000);
+
+  let line_li = show_all_settings_line_li(&mut eval);
+  assert_eq!(
+    line_li.len(),
+    baseline_line_len + 100_000,
+    "pg_show_all_settings must emit one line per surviving key"
+  );
+  let mut name_li: Vec<&str> = Vec::with_capacity(line_li.len());
+  for line in &line_li {
+    let Some((name, _)) = line.split_once('=') else {
+      panic!("pg_show_all_settings line is not name=value: {line}");
+    };
+    name_li.push(name);
+  }
+  assert!(
+    name_li.windows(2).all(|pair| pair[0] < pair[1]),
+    "pg_show_all_settings must stay sorted by key"
+  );
+  assert!(
+    line_li.iter().all(|line| !line.contains("=local-value")),
+    "no transaction-local value may survive a session SET override"
+  );
+
+  eval.commit_local();
+  assert_eq!(
+    custom_value(&mut eval, "custom.swap_000001").as_deref(),
+    Some("session-value"),
+    "COMMIT keeps the session values that replaced the local overlay"
+  );
+  assert_eq!(pg_settings_row_li(&ctx, &source), row_li);
 }
 
 #[test]

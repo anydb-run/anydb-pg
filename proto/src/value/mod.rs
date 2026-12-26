@@ -20,8 +20,8 @@ use core::{
 use std::net::IpAddr;
 
 use anydb_base::{
-  Datum, JsonbDoc, MICRO_PER_DAY, OidMap, OwnedDatum, SqlArray, SqlArrayBuilder, SqlArrayRef,
-  SqlDecimal, SqlInterval, SqlType, write_date, write_time, write_time_tz,
+  Datum, JsonbDoc, OidMap, OwnedDatum, SqlArray, SqlArrayBuilder, SqlArrayRef, SqlDecimal,
+  SqlInterval, SqlType, write_date, write_time, write_time_tz,
 };
 use anydb_int::{
   ExtInt, Int8, Int16, Int32, Int64, Int128, Uint8, Uint16, Uint32, Uint64, Uint128,

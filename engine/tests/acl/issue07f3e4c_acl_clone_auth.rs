@@ -9,7 +9,7 @@
 use std::rc::Rc;
 
 use anydb_base::TimeoutBudget;
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, auth::auth_lookup, engine::CreateRoleSpec};
+use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, auth::try_auth_lookup, engine::CreateRoleSpec};
 use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, Error};
 use anydb_spi_type::EngineId;
 use hio::MockRuntime;
@@ -154,7 +154,9 @@ fn template_clone_keeps_routine_owner_and_acl() -> TestResult {
       .map_err(|err| err.to_string())?;
     let mut tpl_admin = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.org.clone(), tpl.clone(), f.admin_role.clone()).identity,
+      try_auth_lookup(f.org.clone(), tpl.clone(), f.admin_role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(
       &mut tpl_admin,
@@ -189,11 +191,15 @@ fn template_clone_keeps_routine_owner_and_acl() -> TestResult {
       .ok_or("missing cloned dst_r")?;
     let mut dst_exec = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.org.clone(), dst.clone(), exec_role).identity,
+      try_auth_lookup(f.org.clone(), dst.clone(), exec_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut dst_other = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.org.clone(), dst.clone(), other_role).identity,
+      try_auth_lookup(f.org.clone(), dst.clone(), other_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     assert_eq!(
       cell_str(&mut dst_exec, "SELECT low_fn();").await?,

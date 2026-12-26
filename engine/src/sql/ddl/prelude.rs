@@ -17,7 +17,6 @@ pub(super) use anydb_catalog::{
 };
 pub(super) use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildReq};
 pub(super) use anydb_exec::DataRow;
-pub(super) use anydb_fts_core::TsConfig;
 pub(super) use anydb_index::{
   Handle, IndexSpec, KvHnsw, KvHnswIndex, Row as IndexRow, VectorMetric,
 };
@@ -73,6 +72,7 @@ pub(super) use anydb_trigger::{
   ANYDB_INVOKE_FN, Enable as TriggerEnable, Event as TriggerEvent, Level as TriggerLevel,
   Timing as TriggerTiming, TriggerMeta, is_anydb_invoke_parts, parse_invoke_path,
 };
+pub(super) use fts_kernel::TsConfig;
 pub(super) use hio_exec::sleep;
 pub(super) use hio_sync::{AbortSource, Mutex};
 pub(super) use hipstr::LocalHipStr;

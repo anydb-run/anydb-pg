@@ -37,7 +37,6 @@ pub(crate) async fn build_dml_correlated<B: KvStore + Clone + 'static>(
     ctx,
     LeafPlan {
       plan_rc: &plan_rc,
-      pushdown_map: HashMap::default(),
       sql_srf,
       stats: None,
       static_scans,

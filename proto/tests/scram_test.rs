@@ -3,8 +3,8 @@
 mod common;
 
 use anydb_pg_proto::{
-  ClientExchange, ClientFirstMessage, ScramError, ServerExchange, ServerFirstMessage, ServerSecret,
-  random_nonce, random_salt,
+  ChannelBinding, ClientExchange, ClientFirstMessage, SCRAM_MAX_SIDE_NONCE_LEN, SCRAM_SHA_256_PLUS,
+  ScramError, ServerExchange, ServerFirstMessage, ServerSecret, random_nonce, random_salt,
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 
@@ -263,4 +263,45 @@ fn md5_password_matches_postgresql_wire_vector() {
   let actual = md5_password(b"pencil", "user", [1, 2, 3, 4]);
   assert_eq!(actual.as_str(), "md54376eb6913b38f9aaff38dc7cf19ca76");
   assert_eq!(actual.as_bytes().len(), 35);
+}
+
+#[test]
+fn ar91_04_channel_binding_and_nonce_bounds() {
+  let salt = random_salt().unwrap();
+  let secret = ServerSecret::from_password(b"hunter2", &salt, 4_096).unwrap();
+  let cb_data = [0x9a_u8; 32];
+
+  let mut server = ServerExchange::random(&secret)
+    .unwrap()
+    .with_channel_binding("tls-server-end-point", &cb_data)
+    .unwrap();
+  let mut client = ClientExchange::with_binding(
+    "alice",
+    "hunter2",
+    ChannelBinding::tls_server_end_point(&cb_data),
+  )
+  .unwrap();
+  assert_eq!(client.mechanism(), SCRAM_SHA_256_PLUS);
+
+  let server_first = server.client_first(&client.first()).unwrap();
+  let client_final = client.final_message(&server_first).unwrap();
+  let server_final = server.client_final(&client_final).unwrap();
+  client.verify_server_final(&server_final).unwrap();
+
+  let too_long_nonce = "a".repeat(SCRAM_MAX_SIDE_NONCE_LEN + 1);
+  assert!(matches!(
+    ClientExchange::with_nonce_text("alice", "hunter2", &too_long_nonce),
+    Err(ScramError::BadMessage)
+  ));
+
+  let mut strict_server = ServerExchange::random(&secret)
+    .unwrap()
+    .with_optional_channel_binding("tls-unique", &cb_data)
+    .unwrap();
+  let downgrade_client =
+    ClientExchange::with_binding("alice", "hunter2", ChannelBinding::Available).unwrap();
+  assert!(matches!(
+    strict_server.client_first(&downgrade_client.first()),
+    Err(ScramError::ChannelBinding)
+  ));
 }

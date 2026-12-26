@@ -5,7 +5,9 @@ use std::{error, rc::Rc};
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup, engine::normalize_db_name};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup, engine::normalize_db_name,
+};
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -38,7 +40,9 @@ fn concurrent_create_database_across_cores_allows_one_winner() -> TestResult {
     let (org, db, role) = eng_a
       .seed("conc_t", "postgres", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&eng_a), auth.clone());
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&eng_b), auth);
 
@@ -78,10 +82,16 @@ fn pg_dialect_normalization_cross_org_rename_drop_and_rollback() -> TestResult {
       .await?;
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&eng_a),
-      auth_lookup(org_a.clone(), db_a, role_a).identity,
+      try_auth_lookup(org_a.clone(), db_a, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
-    let mut sess_b =
-      EmbedSqlSession::new(Rc::clone(&eng_b), auth_lookup(org_b, db_b, role_b).identity);
+    let mut sess_b = EmbedSqlSession::new(
+      Rc::clone(&eng_b),
+      try_auth_lookup(org_b, db_b, role_b)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
 
     // Unquoted identifiers fold to lowercase; quoted identifiers preserve case.
     sql(run_sql(&mut sess_a, "CREATE DATABASE AppDb").await)?;
@@ -170,13 +180,17 @@ fn rollback_after_seed_failure_cleans_up_name_key() -> TestResult {
     let (org, db, role) = eng
       .seed("rb_t", "postgres", "admin", TimeoutCeiling::default())
       .await?;
-    let mut sess =
-      EmbedSqlSession::new(Rc::clone(&eng), auth_lookup(org.clone(), db, role).identity);
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&eng),
+      try_auth_lookup(org.clone(), db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
 
     sql(run_sql(&mut sess, "CREATE DATABASE tpl_src").await)?;
     let mut src_sess = EmbedSqlSession::new(
       Rc::clone(&eng),
-      auth_lookup(
+      try_auth_lookup(
         org.clone(),
         eng
           .probe()
@@ -189,6 +203,7 @@ fn rollback_after_seed_failure_cleans_up_name_key() -> TestResult {
           .await?
           .ok_or("admin missing")?,
       )
+      .expect("auth lookup requires non-zero tenant and role ids")
       .identity,
     );
     sql(run_sql(&mut src_sess, "CREATE TABLE t(id int8 PRIMARY KEY)").await)?;

@@ -12,7 +12,8 @@ use anydb_pg_parser::{Expr, Literal, Node, Parsed, SetExpr, Stmt};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_rel_sys::{
   CRON_JOB_IDX_NAME, CRON_RUN_FAILED, CRON_RUN_RUNNING, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED,
-  CronJobRow, CronJobRowKey, CronRunRow, CronRunRowKey, CronWireAction, schema_to_table_meta,
+  CronDbCmdPayload, CronJobRow, CronJobRowKey, CronRunRow, CronRunRowKey, CronWireAction,
+  CronWorkerFnPayload, schema_to_table_meta,
 };
 use anydb_spi_cron::{
   CronAction, CronErr, CronJobMeta, CronResult, parse_action, validate_cron_job_spec,
@@ -23,7 +24,7 @@ use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{
   DatabaseId as SpiDatabaseId, Datum, JobId, SchemaId as SpiSchemaId, TenantId,
 };
-use anydb_store::KvRelEngine;
+use anydb_store::{KvRelCatalogTemplate, KvRelEngine};
 use cron_tick::CronExpr;
 
 use super::{EmbedSqlSession, pinned, store_diag};
@@ -31,24 +32,24 @@ use crate::engine::OrgId;
 
 fn wire_from_action(action: &CronAction) -> CronWireAction {
   match action {
-    CronAction::DbCmd { db_name, cmd } => CronWireAction::DbCmd {
+    CronAction::DbCmd { db_name, cmd } => CronWireAction::DbCmd(CronDbCmdPayload {
       db_name: db_name.as_ref().to_owned(),
       cmd: cmd.as_ref().to_owned(),
-    },
-    CronAction::WorkerFn { target, payload } => CronWireAction::WorkerFn {
+    }),
+    CronAction::WorkerFn { target, payload } => CronWireAction::WorkerFn(CronWorkerFnPayload {
       target: target.as_ref().to_owned(),
       payload: payload.clone(),
-    },
+    }),
   }
 }
 
 fn action_from_wire(wire: CronWireAction) -> CronAction {
   match wire {
-    CronWireAction::DbCmd { db_name, cmd } => CronAction::DbCmd {
+    CronWireAction::DbCmd(CronDbCmdPayload { db_name, cmd }) => CronAction::DbCmd {
       db_name: db_name.into_boxed_str(),
       cmd: cmd.into_boxed_str(),
     },
-    CronWireAction::WorkerFn { target, payload } => CronAction::WorkerFn {
+    CronWireAction::WorkerFn(CronWorkerFnPayload { target, payload }) => CronAction::WorkerFn {
       target: target.into_boxed_str(),
       payload,
     },
@@ -177,12 +178,12 @@ pub async fn record_cron_run<B: KvStore + Clone + 'static>(
       "cron run start_time must be positive",
     ));
   }
-  let (state, ok) = if run.status.eq_ignore_ascii_case("running") {
-    (CRON_RUN_RUNNING, false)
+  let state = if run.status.eq_ignore_ascii_case("running") {
+    CRON_RUN_RUNNING
   } else if run.status.eq_ignore_ascii_case("succeeded") {
-    (CRON_RUN_SUCCEEDED, true)
+    CRON_RUN_SUCCEEDED
   } else {
-    (CRON_RUN_FAILED, false)
+    CRON_RUN_FAILED
   };
   if state != CRON_RUN_RUNNING && run.end_time < 0 {
     return Err(pg_error(
@@ -197,9 +198,13 @@ pub async fn record_cron_run<B: KvStore + Clone + 'static>(
     normalize_epoch_sec(run.end_time)
   };
 
-  let rel = KvRelEngine::new(backend);
-  rel.register_static_table(&CRON_RUN_SCHEMA);
-  rel.register_table(schema_to_table_meta(&CRON_RUN_SCHEMA));
+  thread_local! {
+    static CRON_RUN_TEMPLATE: KvRelCatalogTemplate = KvRelCatalogTemplate::from_static_tables(&[(
+      &CRON_RUN_SCHEMA,
+      schema_to_table_meta(&CRON_RUN_SCHEMA),
+    )]);
+  }
+  let rel = CRON_RUN_TEMPLATE.with(|tpl| tpl.instantiate(backend));
   let mut txn = rel
     .begin(
       tenant_id,
@@ -251,7 +256,6 @@ pub async fn record_cron_run<B: KvStore + Clone + 'static>(
     lease_until_ms,
     attempt,
     finished_sec,
-    ok,
     err_msg: run.return_message.clone(),
   };
   check_cron_budget(budget)?;

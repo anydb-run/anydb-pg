@@ -45,10 +45,11 @@ fn parse_inline_constraint_name(span_text: &str) -> Option<String> {
   let stripped = anydb_pg_parser::strip_sql_comments(span_text);
   let rest = stripped.trim_start();
   let kw = "constraint";
-  if rest.len() < kw.len() || !rest[..kw.len()].eq_ignore_ascii_case(kw) {
+  let head = rest.get(..kw.len())?;
+  if !head.eq_ignore_ascii_case(kw) {
     return None;
   }
-  let after_kw = &rest[kw.len()..];
+  let after_kw = rest.get(kw.len()..)?;
   if !after_kw.starts_with(|ch: char| ch.is_ascii_whitespace()) {
     return None;
   }
@@ -73,7 +74,7 @@ fn parse_inline_constraint_name(span_text: &str) -> Option<String> {
   let end = after_ws
     .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
     .unwrap_or(after_ws.len());
-  let ident = &after_ws[..end];
+  let ident = after_ws.get(..end)?;
   (!ident.is_empty()).then(|| ident.to_ascii_lowercase())
 }
 

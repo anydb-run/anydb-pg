@@ -9,7 +9,9 @@ fn temp_schema_isolated_between_sessions() -> TestResult {
     let (org, db, role) = engine
       .seed("ts_org", "ts_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut s2 = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
@@ -44,7 +46,9 @@ fn alter_sequence_persists_pg_sequence_immediately_and_across_reload() -> TestRe
     let (org, db, role) = engine1
       .seed("sq_org", "sq_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut s1 = EmbedSqlSession::new(Rc::clone(&engine1), auth.clone());
 
     exec(
@@ -104,7 +108,9 @@ fn pred_cache_invalidates_after_alter_table_rename_column() -> TestResult {
     let (org, db, role) = engine
       .seed("pc_org", "pc_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     exec(
@@ -157,7 +163,9 @@ fn attach_partition_rejects_out_of_range_and_overlap_without_mutating() -> TestR
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     exec(
@@ -225,7 +233,9 @@ fn attach_partition_rejects_explicit_txn_and_rekeys_secondary_index() -> TestRes
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     exec(
@@ -287,7 +297,9 @@ fn view_trigger_cache_cleared_on_reload_and_db_drop() -> TestResult {
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
-    let auth1 = auth_lookup(org, db, role).identity;
+    let auth1 = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut s1 = EmbedSqlSession::new(Rc::clone(&engine1), auth1.clone());
 
     exec(
@@ -381,7 +393,9 @@ fn attach_partition_preserves_sorted_index_li_with_two_child_indexes() -> TestRe
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     // Parent created BEFORE child, with PRIMARY KEY + p_tx_val_idx (smaller index_id).

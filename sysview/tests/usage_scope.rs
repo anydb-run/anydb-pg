@@ -405,3 +405,44 @@ fn user_usage_hides_other_users_for_database_scope() {
     OwnedDatum::Int8(150)
   );
 }
+
+#[test]
+fn ex2_12_billing_calendar_boundaries_use_civil_date() {
+  let source = multi_db_source();
+  let mut ctx = org_admin_ctx();
+  let byte_hour = 1_000_000_000_u128 * 696_u128;
+  ctx.usage = UsageSnapshot {
+    user_summary_li: vec![UsageUserSummary {
+      org_id: OrgId::new(1),
+      user_id: 7,
+      user_name: String::from("alice"),
+      byte_hour,
+      ..UsageUserSummary::default()
+    }],
+    ..UsageSnapshot::default()
+  };
+
+  let period_col = column("pg_catalog", "pg_billing_current", "period_start");
+  let gb_col = column("pg_catalog", "pg_stat_user_usage", "storage_gb_month");
+
+  // Leap year Feb 29, 2024 (29 days = 696 hours, period_start = 2024-02-01 = Unix day 19_754).
+  ctx.now_ts = 1_709_251_199;
+  let leap_cur = row_li_for("pg_catalog", "pg_billing_current", &source, &ctx);
+  assert_eq!(leap_cur[0][period_col], OwnedDatum::Date(19_754));
+  let leap_user = row_li_for("pg_catalog", "pg_stat_user_usage", &source, &ctx);
+  assert_eq!(leap_user[0][gb_col], OwnedDatum::Float8(1.0));
+
+  // Non-leap Feb 15, 2023 (28 days = 672 hours, period_start = 2023-02-01 = Unix day 19_389).
+  ctx.now_ts = 1_676_462_400;
+  let nonleap_cur = row_li_for("pg_catalog", "pg_billing_current", &source, &ctx);
+  assert_eq!(nonleap_cur[0][period_col], OwnedDatum::Date(19_389));
+  let nonleap_user = row_li_for("pg_catalog", "pg_stat_user_usage", &source, &ctx);
+  assert_eq!(nonleap_user[0][gb_col], OwnedDatum::Float8(696.0 / 672.0));
+
+  // Year-end Dec 31, 2023 (31 days = 744 hours, period_start = 2023-12-01 = Unix day 19_692).
+  ctx.now_ts = 1_704_067_199;
+  let dec_cur = row_li_for("pg_catalog", "pg_billing_current", &source, &ctx);
+  assert_eq!(dec_cur[0][period_col], OwnedDatum::Date(19_692));
+  let dec_user = row_li_for("pg_catalog", "pg_stat_user_usage", &source, &ctx);
+  assert_eq!(dec_user[0][gb_col], OwnedDatum::Float8(696.0 / 744.0));
+}

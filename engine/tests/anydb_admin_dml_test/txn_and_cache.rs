@@ -11,7 +11,7 @@ fn r14_static_dml_is_transactional_supports_extended_binds_and_respects_read_onl
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), db, root).identity,
+      try_auth_lookup(tenant.clone(), db, root).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
     let tid = tenant.tenant_id;
 

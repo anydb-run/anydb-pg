@@ -38,7 +38,7 @@ pub(crate) mod static_rel;
 pub mod tier2;
 
 pub use adapter::PgEngineAdapter;
-pub use auth::{PgOrgAuth, auth_diag, session_identity};
+pub use auth::{PgOrgAuth, auth_diag};
 pub use cluster::RevokeStatus;
 pub use config::AnyDbConfig;
 pub use engine::{

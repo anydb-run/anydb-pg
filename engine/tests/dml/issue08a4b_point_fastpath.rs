@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EngineCtx, QueryOutcome, SessionHandle, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EngineCtx, QueryOutcome, SessionHandle, auth::try_auth_lookup};
 use anydb_spi_kv::KvErr;
 use hio::MockRuntime;
 use probe_store::{ProbeMetric, ProbeStore};
@@ -51,7 +51,9 @@ async fn shared_retry_session()
   let (org, db, role) = engine
     .seed("r7e28_org", "r7e28_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, db, role).identity;
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let bypass_rls = auth.is_superuser;
   let session = SessionHandle::new(engine, auth, bypass_rls);
   Ok((metric, session))
@@ -70,7 +72,9 @@ async fn warm_lease_retry_session()
     .seed("r7e28_org", "r7e28_db", "alice", TimeoutCeiling::default())
     .await?;
   engine.publish_node_lease(TimeoutBudget::empty()).await?;
-  let auth = auth_lookup(org, db, role).identity;
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let bypass_rls = auth.is_superuser;
   let session = SessionHandle::new(engine, auth, bypass_rls);
   Ok((metric, session))
@@ -455,16 +459,16 @@ async fn run_data_prewrite_retry(
       CommitPhase::TableLock,
     ]
   );
-  // Three pessimistic row locks plus one shared `table_ddl_fence_key` lock on
-  // each of the four data-commit attempts (7 total); the table lock is durable.
-  assert_eq!(metric.lock_req_cnt.get() - lock_call_before, 7);
+  // Three pessimistic row locks across the three pessimistic retries, with
+  // zero `table_ddl_fence_key` reads or locks under `SchemaValidator`.
+  assert_eq!(metric.lock_req_cnt.get() - lock_call_before, 3);
   let ddl_fence_get_after = metric
     .get_key_li
     .borrow()
     .iter()
     .filter(|key| key.len() == 12 && key.starts_with(b"t") && key.ends_with(b"_s\x01"))
     .count();
-  assert_eq!(ddl_fence_get_after - ddl_fence_get_before, 4);
+  assert_eq!(ddl_fence_get_after - ddl_fence_get_before, 0);
   Ok(())
 }
 

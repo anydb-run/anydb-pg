@@ -114,7 +114,8 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
         None,
       ))
       .await?;
-    let bob_lookup = auth_lookup(org.clone(), database.clone(), bob_role);
+    let bob_lookup = try_auth_lookup(org.clone(), database.clone(), bob_role)
+      .expect("auth lookup requires non-zero tenant and role ids");
     let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), bob_lookup.identity);
     assert_eq!(
       diag_code(exec_err(&mut bob_session, "SELECT * FROM pg_stat_org_usage").await),

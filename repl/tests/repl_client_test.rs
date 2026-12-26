@@ -62,7 +62,7 @@ fn scram_err(err: anydb_pg_proto::ScramError) -> io::Error {
 }
 
 /// Converts a wire protocol failure into an IO error.
-fn proto_err(err: anydb_pg_proto::ProtoError) -> io::Error {
+fn proto_err(err: anydb_pg_proto::PgOutputError) -> io::Error {
   io::Error::new(io::ErrorKind::InvalidData, err)
 }
 

@@ -88,17 +88,6 @@ impl SlotState {
     })
   }
 
-  /// Builds a new slot at a validated `consistent_point`.
-  ///
-  /// # Panics
-  ///
-  /// Panics if `consistent_point` is an invalid LSN (such as `1`); prefer [`Self::try_new`].
-  #[must_use]
-  pub fn new(name: &str, plugin: &str, consistent_point: u64) -> Self {
-    Self::try_new(name, plugin, consistent_point)
-      .unwrap_or_else(|err| panic!("invalid replication slot LSN {consistent_point}: {err}"))
-  }
-
   /// Acquires the slot lease, bumping the fencing epoch.
   ///
   /// Any live lease is rejected, regardless of its owner: a clean finish always

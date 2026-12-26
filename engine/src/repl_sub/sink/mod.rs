@@ -1,17 +1,14 @@
 //! Inbound apply sink backed by one core KV store.
 
 use anydb_autoid::{KvAutoIdStore, SysIdAllocator};
-use anydb_base::{RawUsageDelta, TableId};
+use anydb_base::{RawUsageDelta, TableId, cold_stack};
 use anydb_catalog::TxIdAllocator;
 use anydb_spi_kv::KvStore;
 use anydb_trigger::RowImage;
 use hio_sync::Mutex;
 
 use super::*;
-use crate::sql::{
-  dml_host::{HnswBuffer, ReplTriggerRunner},
-  pinned,
-};
+use crate::sql::dml_host::{HnswBuffer, ReplTriggerRunner};
 
 mod apply;
 mod lock;
@@ -203,13 +200,13 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
       for (leaf_meta, _) in &leaf_li {
         leaf_proof_li.push(self.identity_proof(relation, leaf_meta)?);
       }
-      let txn_rc = pinned(|| self.ensure_txn_rc()).await?;
+      let txn_rc = self.ensure_txn_rc().await?;
       let mut txn = txn_rc.lock().await;
       for ((leaf_meta, leaf_store), leaf_proof) in leaf_li.iter().zip(&leaf_proof_li) {
         if !leaf_proof.has_pk() {
-          if let Some((_, pair_li)) =
-            pinned(|| self.find_identity_row(relation, key, leaf_meta, leaf_store, &mut txn))
-              .await?
+          if let Some((_, pair_li)) = self
+            .find_identity_row(relation, key, leaf_meta, leaf_store, &mut txn)
+            .await?
           {
             drop(txn);
             return Ok(Some(
@@ -220,7 +217,8 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
         }
         let leaf_handle = self.identity_handle(relation, key, leaf_meta, leaf_proof)?;
         let proj = leaf_store.full_projection();
-        if let Some(stored) = pinned(|| leaf_store.get(&mut *txn, &leaf_handle, &proj))
+        if let Some(stored) = leaf_store
+          .get(&mut *txn, &leaf_handle, &proj)
           .await
           .map_err(|err| ReplError::Hook(err.to_string()))?
         {
@@ -231,10 +229,11 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
       return Ok(None);
     }
     if !proof.has_pk() {
-      let txn_rc = pinned(|| self.ensure_txn_rc()).await?;
+      let txn_rc = self.ensure_txn_rc().await?;
       let mut txn = txn_rc.lock().await;
-      let Some((_, pair_li)) =
-        pinned(|| self.find_identity_row(relation, key, &meta, &store, &mut txn)).await?
+      let Some((_, pair_li)) = self
+        .find_identity_row(relation, key, &meta, &store, &mut txn)
+        .await?
       else {
         return Ok(None);
       };
@@ -243,9 +242,10 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
     }
     let handle = self.identity_handle(relation, key, &meta, &proof)?;
     let proj = store.full_projection();
-    let txn_rc = pinned(|| self.ensure_txn_rc()).await?;
+    let txn_rc = self.ensure_txn_rc().await?;
     let mut txn = txn_rc.lock().await;
-    let Some(stored) = pinned(|| store.get(&mut *txn, &handle, &proj))
+    let Some(stored) = store
+      .get(&mut *txn, &handle, &proj)
       .await
       .map_err(|err| ReplError::Hook(err.to_string()))?
     else {
@@ -259,17 +259,17 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
 impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
   #[inline(never)]
   async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
-    pinned(|| self.begin_inbound(txn_source)).await
+    cold_stack(self.begin_inbound(txn_source)).await
   }
 
   #[inline(never)]
   async fn commit(&mut self, end_lsn: u64) -> ReplResult<()> {
-    pinned(|| self.commit_inbound(end_lsn)).await
+    cold_stack(self.commit_inbound(end_lsn)).await
   }
 
   #[inline(never)]
   async fn abort(&mut self) -> ReplResult<()> {
-    pinned(|| self.abort_inbound()).await
+    cold_stack(self.abort_inbound()).await
   }
 
   async fn relation(&mut self, relation: &InboundRelation) -> ReplResult<()> {
@@ -289,10 +289,10 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
       return Ok(());
     }
     if self.trigger_cfg.is_some() && self.active_txn.is_none() {
-      let _ = pinned(|| self.ensure_txn_rc()).await?;
+      let _ = self.ensure_txn_rc().await?;
     }
     let mut runner = self.trigger.take();
-    let res = pinned(|| self.insert_inner(relation, row, &mut runner)).await;
+    let res = cold_stack(self.insert_inner(relation, row, &mut runner)).await;
     self.trigger = runner;
     if res.is_ok() {
       self.note_copy_row(relation);
@@ -308,10 +308,10 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
     row: &InboundRow,
   ) -> ReplResult<()> {
     if self.trigger_cfg.is_some() && self.active_txn.is_none() {
-      let _ = pinned(|| self.ensure_txn_rc()).await?;
+      let _ = self.ensure_txn_rc().await?;
     }
     let mut runner = self.trigger.take();
-    let res = pinned(|| self.update_inner(relation, old, row, &mut runner)).await;
+    let res = cold_stack(self.update_inner(relation, old, row, &mut runner)).await;
     self.trigger = runner;
     res
   }
@@ -319,10 +319,10 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
   #[inline(never)]
   async fn delete(&mut self, relation: &InboundRelation, key: &InboundRow) -> ReplResult<()> {
     if self.trigger_cfg.is_some() && self.active_txn.is_none() {
-      let _ = pinned(|| self.ensure_txn_rc()).await?;
+      let _ = self.ensure_txn_rc().await?;
     }
     let mut runner = self.trigger.take();
-    let res = pinned(|| self.delete_inner(relation, key, &mut runner)).await;
+    let res = cold_stack(self.delete_inner(relation, key, &mut runner)).await;
     self.trigger = runner;
     res
   }
@@ -343,10 +343,10 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
       ));
     }
     if self.trigger_cfg.is_some() && self.active_txn.is_none() {
-      let _ = pinned(|| self.ensure_txn_rc()).await?;
+      let _ = self.ensure_txn_rc().await?;
     }
     let mut runner = self.trigger.take();
-    let res = pinned(|| self.truncate_inner(rel_id_li, &mut runner)).await;
+    let res = cold_stack(self.truncate_inner(rel_id_li, &mut runner)).await;
     self.trigger = runner;
     res
   }
@@ -357,7 +357,7 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
     relation: &InboundRelation,
     key: &InboundRow,
   ) -> ReplResult<Option<InboundRow>> {
-    pinned(|| self.read_row_inner(relation, key)).await
+    cold_stack(self.read_row_inner(relation, key)).await
   }
 
   async fn set_session_replication_role(&mut self, replica: bool) -> ReplResult<()> {

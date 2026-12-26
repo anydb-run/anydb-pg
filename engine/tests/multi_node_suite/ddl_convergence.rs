@@ -22,7 +22,10 @@ fn two_nodes_converge_on_ddl_and_respect_rollback() -> TestResult {
         .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
 
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -105,7 +108,7 @@ fn two_node_concurrent_ddl_and_autoid_disjoint() -> TestResult {
       node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b.ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty()).await?;
 
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
       let org_id = OrgId::new(auth.tenant_id.get());
       let db_id = DatabaseId::new(auth.db_id.get());
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
@@ -321,7 +324,10 @@ fn concurrent_same_name_ddl_is_rejected() -> TestResult {
         .seed("dup_t", "dup_db", "dup_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       exec(&mut sess_a, "CREATE TABLE dup_t (id int8)").await?;
@@ -352,7 +358,7 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
         .seed("dup_t", "dup_db", "dup_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 

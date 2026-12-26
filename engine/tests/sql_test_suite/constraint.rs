@@ -13,7 +13,8 @@ fn merge_and_on_conflict_enforce_rls_filters_and_checks() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let alice_auth = auth_lookup(org.clone(), database.clone(), role)
+    let alice_auth = try_auth_lookup(org.clone(), database.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
       .identity
       .clone();
     let mut alice = EmbedSqlSession::new(Rc::clone(&engine), alice_auth);
@@ -49,7 +50,10 @@ fn merge_and_on_conflict_enforce_rls_filters_and_checks() -> TestResult {
     }
     let mut bob = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, database, bob_role).identity.clone(),
+      try_auth_lookup(org, database, bob_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone(),
     );
     let abort = AbortSource::new();
 

@@ -2,7 +2,7 @@ use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 
 use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use hio_sync::AbortSource;
 
@@ -129,7 +129,10 @@ pub(super) async fn superuser_session(
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await
     .map_err(boxed)?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok(EmbedSqlSession::new(Rc::clone(engine), auth))
 }
 

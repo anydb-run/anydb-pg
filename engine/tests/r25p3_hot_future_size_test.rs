@@ -6,7 +6,7 @@ use std::{error, time::Instant};
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::try_auth_lookup,
   cdc_feed::BackgroundCdcFeed,
 };
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
@@ -57,7 +57,9 @@ async fn setup_session() -> Result<
   let (org, db, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, db, role).identity;
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let mut session = EmbedSqlSession::new(engine, auth);
   let budget = TimeoutBudget::empty();
   let abort = AbortSource::new().token();

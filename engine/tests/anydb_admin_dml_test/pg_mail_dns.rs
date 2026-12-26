@@ -37,7 +37,9 @@ fn module_registered_static_tables_stream_and_mutate_transactional() -> TestResu
         TimeoutCeiling::default(),
       )
       .await?;
-    let plat_auth = auth_lookup(plat_org, plat_db, plat_root).identity;
+    let plat_auth = try_auth_lookup(plat_org, plat_db, plat_root)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let org_id = plat_auth.tenant_id.get();
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), plat_auth);
 

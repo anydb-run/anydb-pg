@@ -35,25 +35,26 @@ This crate retains only the PostgreSQL engine portion:
 - Secondary state (HNSW, GIN, full-text search, overflow)
 - Bidirectional logical replication and the plugin extension host
 
-Protocol-agnostic Keyspace, catalog change subscription, GC, and configuration come from [`anydb_runtime`](https://crates.io/crates/anydb_runtime); the wire protocol server comes from `anydb_pg_server`.
+Protocol-agnostic catalog, CDC, GC, and configuration types come from the `engine/*` crates and the `anydb_spi_*` contracts; this crate keeps its own ordered CDC feed (`cdc_feed`), and protocol server types come from `anydb_pg_server`.
 
 ## Usage
 
 ```rust
-use anydb_engine_spi::EngineModuleSpi;
 use anydb_pg_engine::PgModule;
+use anydb_spi_proto::ServerModule;
+use anydb_spi_type::EngineId;
 
-assert_eq!(PgModule::KIND, anydb_base::EngineKind::Pg);
+assert_eq!(PgModule::ENGINE, EngineId::PG);
+assert_eq!(PgModule::NAME, "pg");
+assert_eq!(PgModule::DEFAULT_PORT, 5432);
 ```
 
-`PgModule` wires up real organizational authentication, inbound replication, `pgoutput` outbound, and wire protocol server types; the application layer can register it directly—no placeholder stub code required.
+`PgModule` is the compile-time `ServerModule` registration: it exposes `ENGINE`, `NAME`, `CONF_KEY`, `DEFAULT_PORT`, and the static PostgreSQL system-table schema list (`static_schema_li`) for protocol server assembly. The crate also provides real organizational authentication (`PgOrgAuth`), inbound replication (`EmbedInboundSink`), `pgoutput` outbound, and wire protocol server types; the application layer can register it directly—no placeholder stub code required.
 
 ## Features
 
-- No features enabled: engine core
-- `mock`: enables the embedded TiKV/PD simulator for testing and single-node debugging
+- `default`: enables `builtin_all`
+- `cron`: enables pg_cron job support
 - `pg_abi`: links the native C extension host
-- `builtin_all` and each individual extension feature (`pg_trgm`, `pgcrypto`, `uuid_ossp`, `citext`, `unaccent`, `fuzzystrmatch`, `pgvector`, `hstore`): enables built-in extensions
-
-`mock` is excluded from release builds.
+- `builtin_all` and each individual extension feature (`pg_trgm`, `pgcrypto`, `uuid_ossp`, `citext`, `unaccent`, `fuzzystrmatch`, `pgvector`, `hstore`, `pgext`): enables built-in extensions
 

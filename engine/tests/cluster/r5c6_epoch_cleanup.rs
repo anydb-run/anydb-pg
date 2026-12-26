@@ -7,7 +7,7 @@ use std::{error, rc::Rc};
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{SYS_SCHEMA_VER, SchemaVer, schema_ver_key, table_prefix_with};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -56,7 +56,12 @@ fn pg_catalog_store_advances_schema_version_monotonically_without_scan() -> Test
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
 
     exec(
       &mut session,

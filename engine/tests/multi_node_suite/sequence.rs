@@ -15,7 +15,10 @@ fn concurrent_serial_inserts_produce_disjoint_ids() -> TestResult {
         .seed("ser_t", "ser_db", "ser_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       exec(
@@ -57,7 +60,10 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
         .seed("seq_t", "seq_db", "seq_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -170,7 +176,7 @@ fn repeated_nextval_in_one_expression_advances_each_call() -> TestResult {
       let (org, db, role) = node
         .seed("rep_t", "rep_db", "rep_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+      let auth = try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity;
       let mut sess = EmbedSqlSession::new(Rc::clone(&node), auth);
 
       exec(&mut sess, "CREATE SEQUENCE pair_seq").await?;
@@ -222,7 +228,10 @@ fn plpgsql_nextval_function_refills_across_nodes() -> TestResult {
         .seed("plseq_t", "plseq_db", "plseq_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -284,7 +293,9 @@ fn trigger_nextval_refills_without_duplicating_writes() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut sess = EmbedSqlSession::new(Rc::clone(&node), auth);
 
       exec(&mut sess, "CREATE SEQUENCE trig_seq").await?;
@@ -350,7 +361,10 @@ fn alter_sequence_without_restart_never_rewinds_shared_watermark() -> TestResult
         )
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 

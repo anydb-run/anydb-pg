@@ -12,6 +12,7 @@ use anydb_tenant::Error as TenantError;
 use hio_exec::sleep;
 
 use super::*;
+use crate::auth::try_session_identity;
 
 /// Attempts granted to the default catalog bootstrap on a shared cluster.
 ///
@@ -267,15 +268,10 @@ async fn seed_default_catalog<B: KvStore + Clone + 'static>(
     role.scram_verifier = Some(secret.encode().into_bytes());
     engine.alter_role(&role).await?;
   }
-  Ok((session_auth(&org, &database, &role), role.bypass_rls))
-}
-
-pub(crate) fn session_auth(
-  org: &TenantMeta,
-  database: &DatabaseMeta,
-  role: &PgRoleRecord,
-) -> SessionIdentity {
-  session_identity(org, database, role)
+  Ok((
+    try_session_identity(&org, &database, &role).map_err(|err| Error::session(err.to_string()))?,
+    role.bypass_rls,
+  ))
 }
 
 /// Selects `worker_core_cnt + 1` CPUs for the instance.

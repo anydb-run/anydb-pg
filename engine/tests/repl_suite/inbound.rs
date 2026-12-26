@@ -13,7 +13,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
+    let auth = try_auth_lookup(org.clone(), database.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(
@@ -315,7 +315,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
       database.db_id.get(),
     );
     let cfg = ReplConfig::new(OrgId::new(org.tenant_id), database.db_id, "acme_db");
-    let mut slot = SlotState::new("slot_loop_check", "pgoutput", LsnTsoCodec::commit_lsn(2));
+    let mut slot = SlotState::try_new("slot_loop_check", "pgoutput", LsnTsoCodec::commit_lsn(2))?;
     let now_ms = anydb_base::tso_physical_ms(repl_backend.current_tso().await?);
     slot.acquire(cfg.owner_id, now_ms, cfg.lease_ttl_ms)?;
     repl_backend
@@ -373,7 +373,8 @@ fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role)
+    let auth = try_auth_lookup(org.clone(), database.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -513,7 +514,8 @@ fn inbound_null_first_column_allocates_synthetic_row_handle() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role)
+    let auth = try_auth_lookup(org.clone(), database.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());

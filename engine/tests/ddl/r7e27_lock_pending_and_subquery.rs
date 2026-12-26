@@ -7,7 +7,7 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MeshLockWake;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use ddl_error::run_err;
 use ddl_query::run;
@@ -64,7 +64,10 @@ async fn shared_pair()
   let (org, db, role) = engine
     .seed("r7e27_org", "r7e27_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, db, role).identity.clone();
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   let s2 = EmbedSqlSession::new(engine, auth);
   Ok((client, s1, s2))
@@ -75,7 +78,10 @@ async fn mock_pair() -> Result<(MockSession, MockSession), Box<dyn error::Error>
   let (org, db, role) = engine
     .seed("r7e27_org", "r7e27_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, db, role).identity.clone();
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   let s2 = EmbedSqlSession::new(engine, auth);
   Ok((s1, s2))

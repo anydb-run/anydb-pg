@@ -46,8 +46,7 @@ pub(super) async fn install_builtin_scope<B: KvStore + Clone + 'static>(
     txn: plugin_txn,
     budget,
   } = plugin;
-  let org_id = OrgId::new(auth.tenant_id.get());
-  let scope = engine.plugin_scope(org_id, DatabaseId::new(auth.db_id.get()));
+  let scope = engine.plugin_scope_for_tenant(auth.tenant_id, DatabaseId::new(auth.db_id.get()));
   let mut local_delta = PluginDelta::new(scope);
   let mark = plugin_txn.map(|state| state.borrow().savepoint());
   let mut host = LocalPluginCallCtx::default().with_scope(scope);
@@ -160,9 +159,10 @@ pub(super) fn record_installed_scope<B: KvStore + Clone + 'static>(
   ext: InstalledExtension,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<()> {
-  let org_id = OrgId::new(auth.tenant_id.get());
-  let db_id = anydb_base::DatabaseId::new(auth.db_id.get());
-  let scope = engine.plugin_scope(org_id, db_id);
+  let scope = engine.plugin_scope_for_tenant(
+    auth.tenant_id,
+    anydb_base::DatabaseId::new(auth.db_id.get()),
+  );
   let key = normalize_ext_name(&ext.name);
   engine
     .plugin
@@ -190,7 +190,7 @@ pub(super) fn record_c_func_meta_scope<B: KvStore + Clone + 'static>(
 ) -> PgResult<()> {
   let org_id = OrgId::new(auth.tenant_id.get());
   if let Some(state_rc) = plugin_txn {
-    let scope = engine.plugin_scope(org_id, DatabaseId::new(auth.db_id.get()));
+    let scope = engine.plugin_scope_for_tenant(auth.tenant_id, DatabaseId::new(auth.db_id.get()));
     let prev = engine
       .plugin
       .host
@@ -251,7 +251,7 @@ pub(super) async fn persist_extension_record<B: KvStore + Clone + 'static>(
   .await?;
   if let Some(state_rc) = plugin_txn {
     state_rc.borrow_mut().push(DbUndoOp::Ext {
-      scope: engine.plugin_scope(org_id, db_id),
+      scope: engine.plugin_scope_for_tenant(auth.tenant_id, db_id),
       name: normalize_ext_name(&ext.name),
       prev,
     });
@@ -455,7 +455,7 @@ pub(super) async fn exec_create_extension<B: KvStore + Clone + 'static>(
       txn
     } else {
       owned_txn = Rc::new(RefCell::new(PluginTxnState::new(
-        engine.plugin_scope(org_id, db_id),
+        engine.plugin_scope_for_tenant(auth.tenant_id, db_id),
       )));
       &owned_txn
     };
@@ -511,7 +511,7 @@ pub(super) async fn exec_create_extension<B: KvStore + Clone + 'static>(
       };
       // Run the install script first: if it fails no `SYS_META_EXT` row exists,
       // so the extension never appears installed without its objects.
-      let scope = engine.plugin_scope(org_id, db_id);
+      let scope = engine.plugin_scope_for_tenant(auth.tenant_id, db_id);
       let needs_script = !engine.plugin.reg.borrow().is_installed_in(scope, &name);
       let before_func_li = needs_script.then(|| {
         engine

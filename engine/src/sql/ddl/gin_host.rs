@@ -13,10 +13,10 @@ use anydb_fts::{
   key::GinConfig,
   store::{GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore},
 };
-use anydb_fts_core::{TsConfig, TsVector, parse_or_tokenize_vector};
 use anydb_spi_kv::KvStore;
 use anydb_store::Error;
 use anydb_tuple::RowKeyAad;
+use fts_kernel::{TsConfig, TsVector, parse_or_tokenize_vector};
 use hio_sync::AbortToken;
 
 use crate::{Error as EmbedError, engine::EngineCtx};

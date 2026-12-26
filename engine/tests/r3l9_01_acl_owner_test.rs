@@ -11,7 +11,7 @@ use std::rc::Rc;
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{MetaKind, meta_object_key};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
@@ -313,7 +313,9 @@ fn schema_owner_cannot_bypass_object_owner_or_revoke_partial_bits() -> TestResul
       .map_err(|e| e.to_string())?;
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_meta, db_meta, role).identity,
+      try_auth_lookup(org_meta, db_meta, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     exec_ok(
@@ -462,7 +464,9 @@ fn multi_table_grant_failure_rolls_back_first_table_and_strict_marker() -> TestR
 
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_meta, db_meta, role).identity,
+      try_auth_lookup(org_meta, db_meta, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_ok(
       &mut admin,
@@ -535,6 +539,92 @@ fn multi_table_grant_failure_rolls_back_first_table_and_strict_marker() -> TestR
       exec_err(&mut alice2, "SELECT id FROM public.t1").await?,
       "42501"
     );
+    Ok(())
+  })
+}
+
+#[test]
+fn inherited_grantor_revoke_duplicate_target_dedup_and_strict_routine_commit() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let org = "ar71_04_inherit_revoke";
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
+    let (org_meta, db_meta, role) = engine
+      .seed(org, "main_db", "admin", TimeoutCeiling::default())
+      .await
+      .map_err(|e| e.to_string())?;
+    let mut admin = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org_meta, db_meta, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
+
+    exec_ok(
+      &mut admin,
+      r#"
+      CREATE ROLE parent_g LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      CREATE ROLE child_g LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT;
+      CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      CREATE ROLE carol LOGIN PASSWORD 'p' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT parent_g TO child_g;
+      GRANT CONNECT, CREATE ON DATABASE main_db TO parent_g WITH GRANT OPTION;
+      GRANT CONNECT ON DATABASE main_db TO child_g, bob, carol;
+      GRANT USAGE ON SCHEMA public TO parent_g, child_g, bob, carol;
+      CREATE TABLE public.t_inherit (id int8 PRIMARY KEY);
+      INSERT INTO public.t_inherit VALUES (7);
+      GRANT SELECT ON public.t_inherit TO parent_g WITH GRANT OPTION;
+      CREATE FUNCTION public.fn_strict() RETURNS int8 LANGUAGE sql AS 'SELECT 7';
+      "#,
+    )
+    .await?;
+
+    let mut parent_g = login_role(&engine, org, "parent_g").await?;
+    exec_ok(&mut parent_g, "GRANT SELECT ON public.t_inherit TO bob").await?;
+    exec_ok(&mut parent_g, "GRANT CREATE ON DATABASE main_db TO bob").await?;
+
+    let mut bob = login_role(&engine, org, "bob").await?;
+    exec_ok(&mut bob, "SELECT id FROM public.t_inherit").await?;
+    exec_ok(&mut bob, "CREATE SCHEMA bob_ok").await?;
+
+    // Inherited member child_g revokes grants previously issued by parent_g.
+    let mut child_g = login_role(&engine, org, "child_g").await?;
+    exec_ok(&mut child_g, "REVOKE SELECT ON public.t_inherit FROM bob").await?;
+    exec_ok(&mut child_g, "REVOKE CREATE ON DATABASE main_db FROM bob").await?;
+    assert_eq!(
+      exec_err(&mut bob, "SELECT id FROM public.t_inherit").await?,
+      "42501"
+    );
+    assert_eq!(
+      exec_err(&mut bob, "CREATE SCHEMA bob_denied").await?,
+      "42501"
+    );
+
+    // Duplicate target entries inside one GRANT batch collapse cleanly via O(N) dedup.
+    exec_ok(
+      &mut admin,
+      "GRANT SELECT ON public.t_inherit, public.t_inherit TO carol",
+    )
+    .await?;
+    let mut carol = login_role(&engine, org, "carol").await?;
+    exec_ok(&mut carol, "SELECT id FROM public.t_inherit").await?;
+
+    // Strict-mode single routine GRANT/REVOKE routes through unified commit_acl_batch.
+    exec_ok(
+      &mut admin,
+      "REVOKE EXECUTE ON FUNCTION public.fn_strict() FROM PUBLIC",
+    )
+    .await?;
+    assert_eq!(
+      exec_err(&mut carol, "SELECT public.fn_strict()").await?,
+      "42501"
+    );
+    exec_ok(
+      &mut admin,
+      "GRANT EXECUTE ON FUNCTION public.fn_strict() TO carol",
+    )
+    .await?;
+    exec_ok(&mut carol, "SELECT public.fn_strict()").await?;
     Ok(())
   })
 }

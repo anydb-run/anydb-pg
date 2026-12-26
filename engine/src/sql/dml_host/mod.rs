@@ -23,7 +23,6 @@ use anydb_exec::{
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
 use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into};
-use anydb_partition::PartValue;
 use anydb_pg_err::{
   SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_CHECK_VIOLATION,
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,

@@ -17,7 +17,7 @@ use anydb_catalog::{
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::try_auth_lookup,
 };
 use auth::login;
 use hio::MockRuntime;
@@ -200,7 +200,9 @@ fn reverse_fk_index_tracks_children_and_renames() -> TestResult {
       .await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(
       &mut session,
@@ -302,7 +304,9 @@ fn drop_database_cleans_domain_fk_index_and_acl() -> TestResult {
       .await?;
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), main_db, role.clone()).identity,
+      try_auth_lookup(org.clone(), main_db, role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let doomed = engine
       .create_database_budget(
@@ -315,7 +319,9 @@ fn drop_database_cleans_domain_fk_index_and_acl() -> TestResult {
     {
       let mut doomed_sess = EmbedSqlSession::new(
         Rc::clone(&engine),
-        auth_lookup(org.clone(), doomed.clone(), role.clone()).identity,
+        try_auth_lookup(org.clone(), doomed.clone(), role.clone())
+          .expect("auth lookup requires non-zero tenant and role ids")
+          .identity,
       );
       exec_all(
         &mut doomed_sess,

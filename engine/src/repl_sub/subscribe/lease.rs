@@ -6,7 +6,7 @@ use core::{
 };
 use std::time::Instant;
 
-use anydb_base::LeaseOwnerId;
+use anydb_base::{LeaseOwnerId, cold_stack};
 use anydb_catalog::{Catalog, SubLease};
 use hio_sync::AbortSource;
 use log::warn;
@@ -149,11 +149,11 @@ impl<'a, B: KvStore + Clone + 'static> LeaseGatedSink<'a, B> {
   pub(super) async fn reset_initial_copy(&mut self) -> ReplResult<()> {
     let fence = Some((u64::from(self.guard.pg_oid), self.guard.owner_id));
     let guard = &self.guard;
-    pinned(|| {
+    cold_stack(
       self
         .inner
-        .reset_initial_copy_with_fence(fence, || guard.check())
-    })
+        .reset_initial_copy_with_fence(fence, || guard.check()),
+    )
     .await
   }
 }
@@ -168,24 +168,24 @@ impl<'a, B: KvStore + Clone + 'static> InboundSink for LeaseGatedSink<'a, B> {
   #[inline(never)]
   async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
     self.guard.check()?;
-    pinned(|| self.inner.begin(txn_source)).await
+    self.inner.begin(txn_source).await
   }
 
   #[inline(never)]
   async fn commit(&mut self, end_lsn: u64) -> ReplResult<()> {
     self.guard.check()?;
-    pinned(|| {
+    cold_stack(
       self
         .inner
-        .fence_subscription_commit(u64::from(self.guard.pg_oid), self.guard.owner_id)
-    })
+        .fence_subscription_commit(u64::from(self.guard.pg_oid), self.guard.owner_id),
+    )
     .await?;
-    pinned(|| self.inner.commit(end_lsn)).await
+    self.inner.commit(end_lsn).await
   }
 
   #[inline(never)]
   async fn abort(&mut self) -> ReplResult<()> {
-    pinned(|| self.inner.abort()).await
+    self.inner.abort().await
   }
 
   async fn relation(&mut self, relation: &InboundRelation) -> ReplResult<()> {
@@ -195,7 +195,7 @@ impl<'a, B: KvStore + Clone + 'static> InboundSink for LeaseGatedSink<'a, B> {
   #[inline(never)]
   async fn insert(&mut self, relation: &InboundRelation, row: &InboundRow) -> ReplResult<()> {
     self.guard.check()?;
-    pinned(|| self.inner.insert(relation, row)).await
+    self.inner.insert(relation, row).await
   }
 
   #[inline(never)]
@@ -206,19 +206,19 @@ impl<'a, B: KvStore + Clone + 'static> InboundSink for LeaseGatedSink<'a, B> {
     row: &InboundRow,
   ) -> ReplResult<()> {
     self.guard.check()?;
-    pinned(|| self.inner.update(relation, old, row)).await
+    self.inner.update(relation, old, row).await
   }
 
   #[inline(never)]
   async fn delete(&mut self, relation: &InboundRelation, key: &InboundRow) -> ReplResult<()> {
     self.guard.check()?;
-    pinned(|| self.inner.delete(relation, key)).await
+    self.inner.delete(relation, key).await
   }
 
   #[inline(never)]
   async fn truncate(&mut self, rel_id_li: &[u32], option: u8) -> ReplResult<()> {
     self.guard.check()?;
-    pinned(|| self.inner.truncate(rel_id_li, option)).await
+    self.inner.truncate(rel_id_li, option).await
   }
 
   #[inline(never)]
@@ -228,12 +228,12 @@ impl<'a, B: KvStore + Clone + 'static> InboundSink for LeaseGatedSink<'a, B> {
     key: &InboundRow,
   ) -> ReplResult<Option<InboundRow>> {
     self.guard.check()?;
-    pinned(|| self.inner.read_row(relation, key)).await
+    self.inner.read_row(relation, key).await
   }
 
   #[inline(never)]
   async fn set_session_replication_role(&mut self, replica: bool) -> ReplResult<()> {
-    pinned(|| self.inner.set_session_replication_role(replica)).await
+    self.inner.set_session_replication_role(replica).await
   }
 }
 

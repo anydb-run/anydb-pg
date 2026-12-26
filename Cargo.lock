@@ -147,6 +147,7 @@ dependencies = [
  "hio_sync",
  "hipstr",
  "hlc_clock",
+ "icode",
  "ihash",
  "log",
  "loser_tree",
@@ -204,7 +205,6 @@ name = "anydb_expr"
 version = "0.1.2"
 dependencies = [
  "anydb_base",
- "anydb_fts_core",
  "anydb_int",
  "anydb_tuple",
  "byte_wild",
@@ -212,6 +212,7 @@ dependencies = [
  "fancy-regex",
  "fastrand",
  "fearless_simd",
+ "fts_kernel",
  "hio",
  "hio_trait",
  "ipnet",
@@ -236,28 +237,14 @@ version = "0.1.2"
 dependencies = [
  "anydb_autoid",
  "anydb_base",
- "anydb_fts_core",
  "anydb_index",
  "anydb_spi_kv",
  "anydb_store",
  "eliasfano",
+ "fts_kernel",
  "log",
  "ordkey",
  "roaring",
- "thiserror",
-]
-
-[[package]]
-name = "anydb_fts_core"
-version = "0.1.2"
-dependencies = [
- "anydb_base",
- "hipstr",
- "ihash",
- "itoa",
- "lexf",
- "mcut",
- "smallvec",
  "thiserror",
 ]
 
@@ -290,6 +277,7 @@ dependencies = [
  "hio_exec",
  "hipstr",
  "hlc_clock",
+ "icode",
  "ihash",
  "ordkey",
  "pg_bytea",
@@ -434,7 +422,6 @@ dependencies = [
  "anydb_exec",
  "anydb_expr",
  "anydb_fts",
- "anydb_fts_core",
  "anydb_gen",
  "anydb_index",
  "anydb_mock_kv",
@@ -474,6 +461,7 @@ dependencies = [
  "anydb_usage",
  "byte_wild",
  "cron_tick",
+ "fts_kernel",
  "hio",
  "hio_chan",
  "hio_conn",
@@ -491,6 +479,7 @@ dependencies = [
  "log",
  "ordkey",
  "pg_bytea",
+ "pg_copy_wire",
  "record_boundary",
  "rel_derive",
  "serde",
@@ -530,7 +519,6 @@ version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
- "anydb_pg_err",
  "anydb_plan",
  "anydb_sql_ir",
  "ctor",
@@ -538,7 +526,7 @@ dependencies = [
  "log_init",
  "memchr",
  "pg_bytea",
- "phf",
+ "pg_sql_lex",
  "smallvec",
  "strum",
  "thiserror",
@@ -570,8 +558,8 @@ dependencies = [
  "anydb_pg_err",
  "anydb_spi_tenant",
  "base64",
+ "civil_date",
  "ctor",
- "getrandom 0.4.4",
  "hio_sync",
  "hipstr",
  "ihash",
@@ -580,13 +568,13 @@ dependencies = [
  "jiff 1.1.1",
  "log_init",
  "memchr",
- "pbkdf2",
  "pg_bytea",
  "pg_numeric_wire",
+ "pg_output",
+ "pg_temporal_wire",
  "phf",
- "sha2 0.11.3",
+ "scram_sha256",
  "smallvec",
- "stringprep",
  "thiserror",
  "uuid",
  "zerocopy",
@@ -616,6 +604,7 @@ dependencies = [
  "hipstr",
  "ihash",
  "pg_bytea",
+ "pg_copy_wire",
  "smallvec",
  "thiserror",
  "wsieve",
@@ -679,6 +668,7 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "bigdecimal",
+ "civil_date",
  "hio_sync",
  "hipstr",
  "ihash",
@@ -927,6 +917,7 @@ dependencies = [
  "anydb_base",
  "anydb_spi_type",
  "crc32fast",
+ "icode",
  "ordkey",
  "smallvec",
  "thiserror",
@@ -1168,6 +1159,10 @@ checksum = "12f8e7987cbd042a63249497f41aed09f8e65add917ea6566effbc56578d6801"
 dependencies = [
  "generic-array",
 ]
+
+[[package]]
+name = "civil_date"
+version = "0.1.0"
 
 [[package]]
 name = "cmov"
@@ -1462,6 +1457,19 @@ name = "freq_sketch"
 version = "0.1.2"
 dependencies = [
  "ihash",
+]
+
+[[package]]
+name = "fts_kernel"
+version = "0.1.0"
+dependencies = [
+ "hipstr",
+ "ihash",
+ "itoa",
+ "lexf",
+ "mcut",
+ "smallvec",
+ "thiserror",
 ]
 
 [[package]]
@@ -2572,9 +2580,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg_copy_wire"
+version = "0.1.0"
+dependencies = [
+ "pg_bytea",
+ "record_boundary",
+ "thiserror",
+]
+
+[[package]]
 name = "pg_numeric_wire"
 version = "0.1.0"
 dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "pg_output"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "thiserror",
+]
+
+[[package]]
+name = "pg_sql_lex"
+version = "0.1.0"
+dependencies = [
+ "hipstr",
+ "memchr",
+ "pg_bytea",
+ "phf",
+ "strum",
+ "thiserror",
+]
+
+[[package]]
+name = "pg_temporal_wire"
+version = "0.1.0"
+dependencies = [
+ "civil_date",
  "thiserror",
 ]
 
@@ -2992,6 +3037,21 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "scram_sha256"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "getrandom 0.4.4",
+ "hmac 0.13.0",
+ "itoa",
+ "pbkdf2",
+ "sha2 0.11.3",
+ "stringprep",
+ "subtle",
+ "thiserror",
+]
 
 [[package]]
 name = "serde"

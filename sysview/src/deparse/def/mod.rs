@@ -10,7 +10,7 @@ use core::str::from_utf8;
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FkAction, FkMatch, IndexKind, IndexMeta, TableMeta,
 };
-use anydb_index::{EXPR_MAGIC, compile_expr, deparse_expr};
+use anydb_index::{compile_expr, deparse_expr, is_binary_expr};
 use anydb_pg_parser::{ErrorKind, Node, SetExpr, Stmt, parse, parse_expression};
 
 use crate::deparse::{
@@ -278,10 +278,10 @@ fn write_expr_sql(text: &str, out: &mut SqlWriter) -> Result<()> {
   write_expr(&arena, expr, out)
 }
 
-/// Appends stored index expression or predicate bytes (either `EXPR_MAGIC`
-/// binary or UTF-8 SQL text) to `out`.
+/// Appends stored index expression or predicate bytes (either binary frame
+/// or UTF-8 SQL text) to `out`.
 fn write_index_expr_bytes(table: &TableMeta, raw: &[u8], out: &mut SqlWriter) -> Result<()> {
-  if raw.starts_with(&EXPR_MAGIC.to_le_bytes()) {
+  if is_binary_expr(raw) {
     let slot_col_li = table
       .column_li
       .iter()
@@ -299,12 +299,12 @@ fn write_index_expr_bytes(table: &TableMeta, raw: &[u8], out: &mut SqlWriter) ->
 
 /// SQL text of one stored index expression or predicate byte string.
 ///
-/// An `EXPR_MAGIC` binary plan renders as SQL text; UTF-8 SQL text passes
+/// A binary expression plan renders as SQL text; UTF-8 SQL text passes
 /// through verbatim, which is the stored named-text form the catalog
 /// reports. Catalog renderers such as `pg_index.indpred` reuse this instead
 /// of re-implementing the stored-form dispatch.
 pub fn index_expr_text(table: &TableMeta, raw: &[u8]) -> Result<String> {
-  if raw.starts_with(&EXPR_MAGIC.to_le_bytes()) {
+  if is_binary_expr(raw) {
     let mut out = SqlWriter::with_capacity(64);
     write_index_expr_bytes(table, raw, &mut out)?;
     return Ok(out.finish());

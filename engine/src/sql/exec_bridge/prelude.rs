@@ -1,7 +1,7 @@
 //! Sibling items shared by the split `exec_bridge` submodules.
 
 pub(super) use super::{
-  ctx::{BridgeCtx, PgHost, PgQueryHost, execute_query_plan, pushdown_index_range},
+  ctx::{BridgeCtx, PgHost, PgQueryHost, execute_query_plan},
   diag::{exec_diag, internal, is_schema_fence_err, now_sec, plan_diag_err, store_diag},
   exec_provider::PgQueryProvider,
   explain::{collect_expr_col, compute_scan_used_slot_li, unique_plan_parent},
@@ -37,5 +37,4 @@ pub(super) use super::{
     encode_pk_handle, extract_col_ref_li, extract_expr_ref_li, handle_col, pk_col_li,
     table_meta_for,
   },
-  splitter_ctx::build_splitter_ctx_for_leaf,
 };

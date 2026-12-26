@@ -19,7 +19,8 @@ fn rls_permissive_restrictive_and_force_owner_vs_non_owner() -> TestResult {
         None,
       ))
       .await?;
-    let owner_lookup = auth_lookup(alice_org.clone(), alice_database.clone(), owner_role);
+    let owner_lookup = try_auth_lookup(alice_org.clone(), alice_database.clone(), owner_role)
+      .expect("auth lookup requires non-zero tenant and role ids");
     let mut owner_session = EmbedSqlSession::new(Rc::clone(&engine), owner_lookup.identity);
     let mut grantor = EmbedSqlSession::new(Rc::clone(&engine), alice_lookup.identity.clone());
     exec_ok(
@@ -70,7 +71,8 @@ fn rls_permissive_restrictive_and_force_owner_vs_non_owner() -> TestResult {
       .await?;
     exec_ok(&mut grantor, "GRANT USAGE ON SCHEMA public TO bob").await?;
     exec_ok(&mut grantor, "GRANT SELECT ON TABLE public.docs TO bob").await?;
-    let bob_lookup = auth_lookup(alice_org.clone(), alice_database.clone(), bob_role);
+    let bob_lookup = try_auth_lookup(alice_org.clone(), alice_database.clone(), bob_role)
+      .expect("auth lookup requires non-zero tenant and role ids");
     let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), bob_lookup.identity.clone());
     let bob_rows = run_rows(&mut bob_session, "SELECT id FROM docs ORDER BY id").await?;
     assert_eq!(bob_rows, vec![vec![Some(b"1".to_vec())]]);

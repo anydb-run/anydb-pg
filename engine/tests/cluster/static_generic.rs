@@ -16,7 +16,7 @@ use anydb_ddl::SafePointSet;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   AnyDbConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener, PgOrgAuth,
-  auth::session_identity, cdc_feed::BackgroundCdcFeed,
+  auth::try_session_identity, cdc_feed::BackgroundCdcFeed,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{ReplBackend, service_id};
@@ -74,7 +74,8 @@ async fn seed<B: KvStore + Clone + 'static>(
   let (org, database, role) = engine
     .seed("acme", "appdb", "root", TimeoutCeiling::default())
     .await?;
-  let identity = session_identity(&org, &database, &role);
+  let identity = try_session_identity(&org, &database, &role)
+    .expect("session identity requires non-zero tenant and role ids");
   Ok((identity, org.tenant_id, database.db_id.get()))
 }
 

@@ -156,7 +156,7 @@ impl PgReplClient {
   /// Returns an encoding or transport failure.
   pub async fn send(&mut self, msg: &ReplMsg<'_>) -> Result<()> {
     self.draft.clear();
-    msg.encode(&mut self.draft)?;
+    msg.encode(&mut self.draft).map_err(ProtoError::from)?;
     self.stream.write_frame(b'd', &self.draft).await?;
     Ok(())
   }
@@ -224,7 +224,13 @@ impl PgReplClient {
         return Ok(None);
       };
       match frame.tag {
-        b'd' => return Ok(ReplMsg::parse(frame.body).map(Some)?),
+        b'd' => {
+          return Ok(
+            ReplMsg::parse(frame.body)
+              .map(Some)
+              .map_err(ProtoError::from)?,
+          );
+        }
         b'c' => return Ok(None),
         b'E' => {
           let message = error_message(frame.body).unwrap_or("replication error");

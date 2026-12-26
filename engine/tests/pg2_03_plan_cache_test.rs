@@ -5,7 +5,7 @@ use core::str::from_utf8;
 use std::{error::Error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -52,8 +52,8 @@ fn pg2_03_finish_bind_plan_skips_reparse_and_isolates_tenants() -> TestResult {
       .await?;
     let oid_b = anydb_base::OrgId::new(org_b.tenant_id);
     let db_id_b = db_b.db_id;
-    let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org_a, db_a, role_a).identity);
-    let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org_b, db_b, role_b).identity);
+    let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(org_a, db_a, role_a).expect("auth lookup requires non-zero tenant and role ids").identity);
+    let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(org_b, db_b, role_b).expect("auth lookup requires non-zero tenant and role ids").identity);
 
     exec_sql(&mut sess_a, "CREATE TABLE t_a (id int PRIMARY KEY, v text);").await?;
     exec_sql(&mut sess_b, "CREATE TABLE t_b (id int PRIMARY KEY, v text); INSERT INTO t_b VALUES (1, 'ok'), (2, 'two');").await?;

@@ -13,7 +13,7 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_net::{CancelHub, CancelRegistry, CancelReq, PID_NODE_MASK, encode_pid, pid_node_id};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   cdc_feed::BackgroundCdcFeed,
   cluster::{EmbedCancelListener, EmbedClusterHook, EmbedNotifyListener},
 };
@@ -62,7 +62,10 @@ fn cluster_views_aggregate_node_leases_and_slots() -> TestResult {
 
       let tid = OrgId::new(org.tenant_id);
       let did = db.db_id;
-      let mut auth = auth_lookup(org, db, role).identity.clone();
+      let mut auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       // Compute-node rows carry the reserved system scope, so only a cluster
       // superuser sees them in `pg_stat_activity`.
       auth.is_superuser = true;
@@ -71,7 +74,7 @@ fn cluster_views_aggregate_node_leases_and_slots() -> TestResult {
       node_b.publish_node_lease(TimeoutBudget::empty()).await?;
       let ts = node_a.probe().tso.tso().await?;
       let now_ms = tso_physical_ms(ts);
-      let mut slot = SlotState::new("slot_a", "pgoutput", 0x1000);
+      let mut slot = SlotState::try_new("slot_a", "pgoutput", 0x1000)?;
       slot.acquire(7, now_ms, 60_000)?;
       node_a
         .probe()
@@ -119,7 +122,10 @@ fn advisory_leases_are_visible_across_nodes() -> TestResult {
 
       let tid = OrgId::new(org.tenant_id);
       let did = db.db_id;
-      let auth = auth_lookup(org, db, role).identity.clone();
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -165,7 +171,10 @@ fn cross_node_cancel_signal_aborts_target_backend() -> TestResult {
         .seed("can_t", "can_db", "can_u", TimeoutCeiling::default())
         .await?;
 
-      let mut auth = auth_lookup(org, db, role).identity.clone();
+      let mut auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       auth.is_superuser = true;
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
@@ -221,7 +230,10 @@ fn cross_node_terminate_marks_the_target_session() -> TestResult {
 
       let _tid = OrgId::new(org.tenant_id);
       let _did = db.db_id;
-      let auth = auth_lookup(org, db, role).identity.clone();
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
       // Pin the wire backend pid so the cross-node signal targets this
@@ -272,7 +284,10 @@ fn notify_cdc_listener_delivers_across_nodes() -> TestResult {
 
       let tid = OrgId::new(org.tenant_id);
       let did = db.db_id;
-      let auth = auth_lookup(org, db, role).identity.clone();
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -340,7 +355,9 @@ fn notify_delivers_across_cores_of_one_node() -> TestResult {
         .seed("core_t", "core_db", "core_u", TimeoutCeiling::default())
         .await?;
 
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&core_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&core_a), auth);
 
@@ -379,7 +396,9 @@ fn notify_ignores_low_pid_bit_collisions_between_full_node_ids() -> TestResult {
         .seed("coll_t", "coll_db", "coll_u", TimeoutCeiling::default())
         .await?;
 
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
 
@@ -413,7 +432,9 @@ fn sibling_hook_shares_one_notify_pipeline_and_wakes_shared_registry() -> TestRe
         .seed("sib_t", "sib_db", "sib_u", TimeoutCeiling::default())
         .await?;
 
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
 
@@ -530,7 +551,10 @@ fn heterogeneous_core_width_claims_only_the_target_core() -> TestResult {
         .await?;
 
       let pid = encode_pid(node_b_id, 6, 1);
-      let mut auth = auth_lookup(org, db, role).identity.clone();
+      let mut auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       auth.is_superuser = true;
       let mut sess = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       sess.set_backend_pid(pid);
@@ -596,7 +620,10 @@ fn repeated_cancel_rearms_the_abort_source() -> TestResult {
 
       let org_id = OrgId::new(org.tenant_id);
       let db_id = db.db_id;
-      let auth = auth_lookup(org, db, role).identity.clone();
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       // The signal prefix is derived from the pid's node field, so the test
       // session must carry node B's id.
       let pid = encode_pid(node_b.node_id_wire(), 0, 4243);

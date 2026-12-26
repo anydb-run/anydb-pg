@@ -8,13 +8,13 @@ use crate::{
   static_rel::{StaticScanMap, preload_static_scans},
 };
 
-/// Compiles and pulls one query plan through `PushdownSplitter` + `anydb_exec`.
+/// Compiles and pulls one query plan through `anydb_exec`.
 pub(crate) async fn execute_query_plan<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   param_li: Vec<OwnedDatum>,
   root_override: Option<PlanId>,
-  scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
+  scan_stat: Option<Rc<RefCell<ScanStat>>>,
 ) -> PgResult<Vec<DataRow>> {
   let effective_plan = match root_override {
     Some(root) => {
@@ -101,7 +101,7 @@ pub(crate) async fn execute_query_plan_rc<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
-  scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
+  scan_stat: Option<Rc<RefCell<ScanStat>>>,
 ) -> PgResult<Vec<DataRow>> {
   pinned(|| execute_query_plan_rc_outer(ctx, plan_rc, param_li, scan_stat, None, None)).await
 }
@@ -275,7 +275,7 @@ async fn execute_query_plan_rc_outer<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
-  scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
+  scan_stat: Option<Rc<RefCell<ScanStat>>>,
   outer: Option<OuterRowCell>,
   cte_state: Option<CteStateMap>,
 ) -> PgResult<Vec<DataRow>> {
@@ -408,24 +408,6 @@ async fn execute_query_plan_rc_outer<B: KvStore + Clone + 'static>(
   .await
 }
 
-/// Splits `plan` across its main root and all reachable subqueries, CTE bodies
-/// and DML-CTE roots in a single post-order pass.
-///
-/// Shared by execution and `EXPLAIN (TIKV)` so both observe the exact same
-/// pushdown plan.
-pub(crate) fn split_plan_leaves<B: KvStore + Clone + 'static>(
-  ctx: &BridgeCtx<'_, B>,
-  plan_ref: &PlanRef<'_>,
-  root: PlanId,
-  param_li: &[OwnedDatum],
-) -> PgResult<Vec<LeafPushdown>> {
-  PushdownSplitter::<PgDialect>::new(*plan_ref, SplitterCtx::default())
-    .split_all_leaves_with(root, |leaf| {
-      build_splitter_ctx_for_leaf(ctx, plan_ref, leaf, param_li)
-    })
-    .map_err(plan_diag_err)
-}
-
 /// Compiles `plan_rc` into a [`PhysExec<B>`] tree backed by live `EngineCtx` leaves.
 pub(crate) fn compile_plan_rc_with_spi<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
@@ -455,19 +437,10 @@ pub(crate) fn compile_plan_rc_with_spi<B: KvStore + Clone + 'static>(
     }
     Rc::new(rewritten)
   };
-  let plan_ref = PlanIr::as_ref(&plan_rc);
-  let leaf_li = split_plan_leaves(ctx, &plan_ref, plan_rc.root(), param_li)?;
-  let mut pushdown_map = HashMap::with_capacity(leaf_li.len());
-  for leaf in &leaf_li {
-    if let Some(scan_id) = leaf.plan.scan_plan_id {
-      pushdown_map.insert(scan_id, leaf.plan.clone());
-    }
-  }
   let leaf = make_leaf_fn(
     ctx,
     LeafPlan {
       plan_rc: &plan_rc,
-      pushdown_map,
       sql_srf,
       stats,
       static_scans,

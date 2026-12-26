@@ -13,7 +13,7 @@ use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   AnyDbConfig, CreateRoleSpec, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
 };
 use anydb_spi_tenant::{CapMask, Error, SessionIdentity};
 use auth::{exec, login_with as lookup};
@@ -63,10 +63,17 @@ fn org_ddl_leaves_a_peer_org_caches_untouched() -> TestResult {
     let (org_b, db_b, role_b) = engine
       .seed("iso_b", "iso_b_db", "iso_b_u", TimeoutCeiling::default())
       .await?;
-    let mut sess_a = session_for(&engine, &auth_lookup(org_a, db_a, role_a).identity);
+    let mut sess_a = session_for(
+      &engine,
+      &try_auth_lookup(org_a, db_a, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let mut sess_b = session_for(
       &engine,
-      &auth_lookup(org_b.clone(), db_b.clone(), role_b).identity,
+      &try_auth_lookup(org_b.clone(), db_b.clone(), role_b)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     exec(&mut sess_b, "CREATE TABLE b_probe (id int8)").await?;
@@ -156,7 +163,9 @@ fn scoped_reload_preserves_role_defaults_and_extensions() -> TestResult {
         None,
       ))
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = session_for(&engine, &auth);
 
     exec(
@@ -212,7 +221,9 @@ fn blocking_shared_advisory_acquire_wakes_without_polling() -> TestResult {
     let (org, db, role) = engine
       .seed("wake_t", "wake_db", "wake_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut holder = session_for(&engine, &auth);
     let mut waiter = session_for(&engine, &auth);
 
@@ -253,7 +264,9 @@ fn peer_node_advisory_release_wakes_a_separate_process() -> TestResult {
     let (org, db, role) = node_a
       .seed("peer_t", "peer_db", "peer_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut holder = session_for(&node_a, &auth);
     let mut waiter = session_for(&node_b, &auth);
 
@@ -326,7 +339,12 @@ fn database_allow_connections_false_reaches_peer_login() -> TestResult {
     // A successful login primes B's org snapshot.
     let _ = lookup(&auth, "conn_u", "conn_db", "conn_t").await?;
 
-    let mut session_a = session_for(&node_a, &auth_lookup(org, db, role).identity);
+    let mut session_a = session_for(
+      &node_a,
+      &try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     exec(
       &mut session_a,
       "ALTER DATABASE \"conn_db\" ALLOW_CONNECTIONS = false",
@@ -367,7 +385,12 @@ fn sibling_database_survives_one_database_lazy_load() -> TestResult {
       Tso::new(1),
     ));
 
-    let mut session = session_for(&engine, &auth_lookup(org, db_a, role).identity);
+    let mut session = session_for(
+      &engine,
+      &try_auth_lookup(org, db_a, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let out = try_exec(
       &mut session,
       "SELECT datname FROM pg_database ORDER BY datname",
@@ -430,7 +453,9 @@ fn org_invalidation_keeps_resident_objects_until_reload() -> TestResult {
     let (org, db, role) = engine
       .seed("tinv_t", "tinv_db", "tinv_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = session_for(&engine, &auth);
 
     exec(&mut session, "CREATE TABLE keep_tbl (id int8)").await?;
@@ -507,7 +532,9 @@ fn ensure_db_loaded_does_not_mask_sibling_pg_database() -> TestResult {
     let (org, db, role) = engine
       .seed("dbs_t", "dbs_primary", "dbs_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db.clone(), role.clone()).identity;
+    let auth = try_auth_lookup(org, db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
 
     let sibling = DatabaseMeta {
       pg_oid: 77_001,

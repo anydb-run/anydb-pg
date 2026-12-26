@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -33,7 +33,12 @@ fn drop_database_propagates_acl_delete_failure() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     session
       .execute_simple(
         "CREATE DATABASE victim",

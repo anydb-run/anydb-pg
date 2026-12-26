@@ -9,7 +9,7 @@ use anydb_catalog::{Catalog, GcLease, MeshLockWake, NodeLease, node_lease_key};
 use anydb_ddl::{GcLeaseStamp, GcQueue};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::KeyspaceCodec;
@@ -72,7 +72,9 @@ async fn fixture(node_id: u32, cfg: AnyDbConfig) -> Result<Fixture, Box<dyn erro
     .await?;
   let mut session = EmbedSqlSession::new(
     Rc::clone(&engine),
-    auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+    try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
   );
   exec(
     &mut session,
@@ -141,7 +143,9 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
     let f = fixture(211, cfg.clone()).await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
+      try_auth_lookup(f.org.clone(), f.db.clone(), f.role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
     exec(
@@ -211,7 +215,9 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
     .await?;
     let mut stale = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
+      try_auth_lookup(f.org.clone(), f.db.clone(), f.role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let err = exec(&mut stale, "BEGIN ISOLATION LEVEL SERIALIZABLE")
       .await
@@ -237,7 +243,9 @@ fn lost_registration_blocks_commit_without_business_residue() -> TestResult {
     let f = fixture(222, cfg).await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
+      try_auth_lookup(f.org.clone(), f.db.clone(), f.role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let phys = {
       let dir = f.engine.probe().dir.borrow();
@@ -309,7 +317,9 @@ fn expired_node_lease_blocks_commit_without_business_residue() -> TestResult {
     let f = fixture(224, cfg).await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
+      try_auth_lookup(f.org.clone(), f.db.clone(), f.role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let phys = {
       let dir = f.engine.probe().dir.borrow();
@@ -374,11 +384,15 @@ fn two_nodes_keep_later_epoch_and_fail_write_skew() -> TestResult {
       .await?;
     let mut node_a = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
+      try_auth_lookup(f.org.clone(), f.db.clone(), f.role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut node_b = EmbedSqlSession::new(
       Rc::clone(&peer),
-      auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
+      try_auth_lookup(f.org.clone(), f.db.clone(), f.role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let phys = {
       let dir = f.engine.probe().dir.borrow();

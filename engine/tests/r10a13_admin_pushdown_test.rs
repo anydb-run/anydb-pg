@@ -9,7 +9,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_rel_sys::UsageRollupRow;
 use anydb_spi_kv::KvStore;
@@ -109,7 +109,10 @@ fn usage_point_query_scans_only_target_key_range() -> TestResult {
     }
     txn.commit().await?;
 
-    let plat_auth = auth_lookup(plat_org, plat_db, plat_root).identity.clone();
+    let plat_auth = try_auth_lookup(plat_org, plat_db, plat_root)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), plat_auth);
     let _ = query(&mut sess, "SELECT 1")
       .await

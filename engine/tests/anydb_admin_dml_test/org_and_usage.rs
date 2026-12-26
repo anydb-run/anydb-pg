@@ -18,7 +18,7 @@ fn r14_principal_freeze_and_cross_tenant_write_isolation() -> TestResult {
 
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_a.clone(), db_a, role_a.clone()).identity,
+      try_auth_lookup(org_a.clone(), db_a, role_a.clone()).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
 
     // Tenant A cannot insert or update rows targeting Tenant B (`42501`).

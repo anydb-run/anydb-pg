@@ -7,7 +7,7 @@ use anydb_pg_repl::{
 
 #[test]
 fn slot_state_round_trip_encoding() {
-  let mut state = SlotState::new("slot_a", "pgoutput", 0);
+  let mut state = SlotState::try_new("slot_a", "pgoutput", 0).expect("valid slot state");
   state.acquire(7, 100, 1_000).expect("acquire");
   state.two_phase = true;
   state.failover = true;
@@ -22,7 +22,7 @@ fn slot_state_round_trip_encoding() {
 
 #[test]
 fn lease_fencing_rejects_a_second_live_owner() {
-  let mut state = SlotState::new("slot_a", "pgoutput", 0);
+  let mut state = SlotState::try_new("slot_a", "pgoutput", 0).expect("valid slot state");
   state.acquire(1, 100, 50).expect("first owner");
   assert_eq!(state.lease_epoch, 1);
   let err = state.acquire(2, 120, 50).expect_err("live owner active");
@@ -42,7 +42,7 @@ fn lease_fencing_rejects_a_second_live_owner() {
 
 #[test]
 fn expired_lease_cannot_renew_its_own_epoch() {
-  let mut state = SlotState::new("slot_a", "pgoutput", 0);
+  let mut state = SlotState::try_new("slot_a", "pgoutput", 0).expect("valid slot state");
   state.acquire(1, 100, 50).expect("acquire");
   state.renew(1, 149, 50).expect("renew before expiry");
   assert_eq!(state.lease_until_ms, 199);
@@ -63,7 +63,7 @@ fn expired_lease_cannot_renew_its_own_epoch() {
 
 #[test]
 fn subscriber_acknowledgement_is_monotonic() {
-  let mut state = SlotState::new("slot_a", "pgoutput", 0);
+  let mut state = SlotState::try_new("slot_a", "pgoutput", 0).expect("valid slot state");
   state.acknowledge(LsnTsoCodec::end_lsn(20)).expect("ack");
   state
     .acknowledge(LsnTsoCodec::end_lsn(10))
@@ -116,14 +116,14 @@ fn snapshot_record_round_trip_and_expiry() {
 #[test]
 fn oversized_slot_plugin_and_snapshot_names_fail_encoding() {
   let too_long = "x".repeat(usize::from(u16::MAX) + 1);
-  let bad_name = SlotState::new(&too_long, "pgoutput", 0);
+  let bad_name = SlotState::try_new(&too_long, "pgoutput", 0).expect("valid slot state");
   let err = bad_name.encode().expect_err("oversized slot name");
   assert!(
     matches!(err, Error::Syntax(_)),
     "expected Syntax, got {err:?}"
   );
 
-  let bad_plugin = SlotState::new("slot_a", &too_long, 0);
+  let bad_plugin = SlotState::try_new("slot_a", &too_long, 0).expect("valid slot state");
   let err = bad_plugin.encode().expect_err("oversized plugin name");
   assert!(
     matches!(err, Error::Syntax(_)),

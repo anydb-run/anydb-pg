@@ -228,8 +228,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let org = self
       .tenant_plane()
       .load_tenant(tenant_id)
-      .await
-      .map_err(|err| Error::Runtime(Box::new(err.to_string())))?
+      .await?
       .map(|tenant| {
         let mut ceiling = TimeoutCeiling::default();
         if tenant.timeout_ceiling != 0 {

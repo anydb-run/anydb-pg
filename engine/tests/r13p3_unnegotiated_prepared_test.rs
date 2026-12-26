@@ -7,11 +7,11 @@
 use core::{fmt, time::Duration};
 use std::{cell::RefCell, error, io, net::Ipv4Addr, rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, cold_pin};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   engine::{SubscriptionSyncState, subscription_state_key},
 };
 use anydb_pg_proto::{
@@ -24,7 +24,7 @@ use anydb_pg_repl::{
 };
 use anydb_pg_server::{Incoming, Listener};
 use anydb_spi_tenant::SessionIdentity;
-use hio::{MockRuntime, current_net_core};
+use hio::{MockRuntime, Runtime, current_net_core};
 use hio_exec::timeout;
 use hio_sync::AbortSource;
 
@@ -71,7 +71,8 @@ async fn setup() -> Result<Fixture, Box<dyn error::Error>> {
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org.clone(), database.clone(), role)
+  let auth = try_auth_lookup(org.clone(), database.clone(), role)
+    .expect("auth lookup requires non-zero tenant and role ids")
     .identity
     .clone();
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
@@ -429,77 +430,106 @@ fn keepalive_body(wal_end: u64) -> io::Result<Vec<u8>> {
   Ok(body)
 }
 
-#[hio::test]
-async fn live_disconnect_cleanup_and_reconnect_applies_once() -> io::Result<()> {
-  let body: TestResult = async {
-    let mut fx = setup().await?;
-    run_sql(
-      &mut fx.session,
-      "CREATE TABLE t (id bigint PRIMARY KEY, v bigint)",
-    )
-    .await?;
-    let rel_id = 1332;
-    let (baseline_sink, _) = seed_baseline(&fx, rel_id).await?;
-    drop(baseline_sink);
+#[test]
+fn live_disconnect_cleanup_and_reconnect_applies_once() -> io::Result<()> {
+  let rt = Runtime::new()?;
+  rt.block_on(cold_pin(|| async {
+    let body: TestResult = cold_pin(|| async {
+      let mut fx = cold_pin(setup).await?;
+      cold_pin(|| {
+        run_sql(
+          &mut fx.session,
+          "CREATE TABLE t (id bigint PRIMARY KEY, v bigint)",
+        )
+      })
+      .await?;
+      let rel_id = 1332;
+      let (baseline_sink, _) = cold_pin(|| seed_baseline(&fx, rel_id)).await?;
+      drop(baseline_sink);
 
-    let listener = Listener::bind_tcp(
-      current_net_core(),
-      (Ipv4Addr::LOCALHOST, 0),
-      Default::default(),
-    )
-    .map_err(io_err)?;
-    let port = listener.tcp_addr().map_err(io_err)?.port();
-    let log = Rc::new(RefCell::new(ReplLog::default()));
-    let server_log = Rc::clone(&log);
+      let listener = Listener::bind_tcp(
+        current_net_core(),
+        (Ipv4Addr::LOCALHOST, 0),
+        Default::default(),
+      )
+      .map_err(io_err)?;
+      let port = listener.tcp_addr().map_err(io_err)?.port();
+      let log = Rc::new(RefCell::new(ReplLog::default()));
+      let server_log = Rc::clone(&log);
 
-    let rel_payload = relation_frame(rel_id)?;
-    let begin_payload = begin_frame(90, 20)?;
-    let ins_payload = insert_frame(rel_id, "2", "20")?;
-    let commit_payload = commit_frame(90, 90)?;
-    let bad_prepared = encode_frame(&PgOutputMsg::CommitPrepared {
-      flag: 0,
-      commit_lsn: 120,
-      end_lsn: 120,
-      commit_time: 9,
-      xid: 99,
-      gid: "gid_bad",
-    })?;
+      let rel_payload = relation_frame(rel_id)?;
+      let begin_payload = begin_frame(90, 20)?;
+      let ins_payload = insert_frame(rel_id, "2", "20")?;
+      let commit_payload = commit_frame(90, 90)?;
+      let bad_prepared = encode_frame(&PgOutputMsg::CommitPrepared {
+        flag: 0,
+        commit_lsn: 120,
+        end_lsn: 120,
+        commit_time: 9,
+        xid: 99,
+        gid: "gid_bad",
+      })?;
 
-    let server = async move {
-      for attempt in 0..2_u8 {
-        let mut conn = match listener.accept().await.map_err(io_err)? {
-          Incoming::Conn(conn) => conn,
-          _ => return Err(io::Error::other("expected a replication connection")),
-        };
-        conn.read_startup().await?;
-        conn.write_frame(b'R', &[0, 0, 0, 0]).await?;
-        conn.write_frame(b'Z', b"I").await?;
-        conn.flush().await?;
+      let server = cold_pin(|| async move {
+        for attempt in 0..2_u8 {
+          let mut conn = match listener.accept().await.map_err(io_err)? {
+            Incoming::Conn(conn) => conn,
+            _ => return Err(io::Error::other("expected a replication connection")),
+          };
+          conn.read_startup().await?;
+          conn.write_frame(b'R', &[0, 0, 0, 0]).await?;
+          conn.write_frame(b'Z', b"I").await?;
+          conn.flush().await?;
 
-        let query = conn
-          .read_frame()
-          .await?
-          .ok_or_else(|| io::Error::other("missing START_REPLICATION"))?;
-        assert_eq!(query.tag, b'Q');
-        let query_text = String::from_utf8_lossy(query.body)
-          .trim_end_matches('\0')
-          .to_owned();
-        server_log.borrow_mut().start_query_li.push(query_text);
-        conn.write_frame(b'W', &[0, 0, 0]).await?;
-        conn.flush().await?;
+          let query = conn
+            .read_frame()
+            .await?
+            .ok_or_else(|| io::Error::other("missing START_REPLICATION"))?;
+          assert_eq!(query.tag, b'Q');
+          let query_text = String::from_utf8_lossy(query.body)
+            .trim_end_matches('\0')
+            .to_owned();
+          server_log.borrow_mut().start_query_li.push(query_text);
+          conn.write_frame(b'W', &[0, 0, 0]).await?;
+          conn.flush().await?;
 
-        conn
-          .write_frame(b'd', &xlog_body(&rel_payload, 50)?)
-          .await?;
-        conn
-          .write_frame(b'd', &xlog_body(&begin_payload, 90)?)
-          .await?;
-        conn
-          .write_frame(b'd', &xlog_body(&ins_payload, 90)?)
-          .await?;
-        if attempt == 0 {
-          // Request feedback before injecting the unnegotiated prepared frame.
-          conn.write_frame(b'd', &keepalive_body(120)?).await?;
+          conn
+            .write_frame(b'd', &xlog_body(&rel_payload, 50)?)
+            .await?;
+          conn
+            .write_frame(b'd', &xlog_body(&begin_payload, 90)?)
+            .await?;
+          conn
+            .write_frame(b'd', &xlog_body(&ins_payload, 90)?)
+            .await?;
+          if attempt == 0 {
+            // Request feedback before injecting the unnegotiated prepared frame.
+            conn.write_frame(b'd', &keepalive_body(120)?).await?;
+            conn.flush().await?;
+            if let Some(reply) = conn.read_frame().await?
+              && reply.tag == b'd'
+              && let ReplMsg::StandbyStatusUpdate {
+                write_lsn,
+                flush_lsn,
+                apply_lsn,
+                ..
+              } = ReplMsg::parse(reply.body).map_err(io_err)?
+            {
+              server_log
+                .borrow_mut()
+                .status_lsn_li
+                .push((write_lsn, flush_lsn, apply_lsn));
+            }
+            conn
+              .write_frame(b'd', &xlog_body(&bad_prepared, 120)?)
+              .await?;
+            conn.flush().await?;
+            continue;
+          }
+          conn
+            .write_frame(b'd', &xlog_body(&commit_payload, 90)?)
+            .await?;
+          conn.write_frame(b'd', &keepalive_body(90)?).await?;
           conn.flush().await?;
           if let Some(reply) = conn.read_frame().await?
             && reply.tag == b'd'
@@ -515,124 +545,104 @@ async fn live_disconnect_cleanup_and_reconnect_applies_once() -> io::Result<()> 
               .status_lsn_li
               .push((write_lsn, flush_lsn, apply_lsn));
           }
-          conn
-            .write_frame(b'd', &xlog_body(&bad_prepared, 120)?)
-            .await?;
+          conn.write_frame(b'c', &[]).await?;
           conn.flush().await?;
-          continue;
         }
-        conn
-          .write_frame(b'd', &xlog_body(&commit_payload, 90)?)
-          .await?;
-        conn.write_frame(b'd', &keepalive_body(90)?).await?;
-        conn.flush().await?;
-        if let Some(reply) = conn.read_frame().await?
-          && reply.tag == b'd'
-          && let ReplMsg::StandbyStatusUpdate {
-            write_lsn,
-            flush_lsn,
-            apply_lsn,
-            ..
-          } = ReplMsg::parse(reply.body).map_err(io_err)?
-        {
-          server_log
-            .borrow_mut()
-            .status_lsn_li
-            .push((write_lsn, flush_lsn, apply_lsn));
+        Ok(())
+      });
+
+      let client = cold_pin(|| async {
+        let persisted = load_sync(&fx, rel_id)
+          .await?
+          .ok_or("missing persisted sync state")?;
+        assert_eq!(persisted.applied_lsn, 50);
+
+        // Attempt 1: interrupted by unnegotiated CommitPrepared mid-transaction.
+        let mut sub1 = connect_sub(port).await?;
+        sub1.resume_from(persisted.applied_lsn);
+        sub1
+          .start_replication(persisted.applied_lsn)
+          .await
+          .map_err(io_err)?;
+        let mut sink1 = new_sink(&fx, rel_id, persisted.clone());
+        sink1.set_session_replication_role(true).await?;
+        let abort = AbortSource::new().token();
+        let res1 = cold_pin(|| sub1.run(&mut sink1, &abort)).await;
+        match res1 {
+          Err(err) => assert!(
+            err.to_string().contains("protocol"),
+            "expected protocol failure from CommitPrepared, got {err}"
+          ),
+          Ok(()) => assert!(
+            res1.is_err(),
+            "unnegotiated CommitPrepared must fail live stream"
+          ),
         }
-        conn.write_frame(b'c', &[]).await?;
-        conn.flush().await?;
-      }
+        assert_eq!(sub1.applied_lsn(), 50);
+        assert_feedback_lsn(sub1.applied_lsn(), 50);
+        drop(sink1);
+
+        // Persisted state and table rows must remain at baseline.
+        let after_err = load_sync(&fx, rel_id)
+          .await?
+          .ok_or("missing persisted sync state after disconnect")?;
+        assert_eq!(after_err.applied_lsn, 50);
+        let row_li =
+          cold_pin(|| run_sql(&mut fx.session, "SELECT id, v FROM t ORDER BY id")).await?;
+        assert_eq!(row_li.len(), 1);
+        assert_eq!(cell_txt(&row_li[0], 0), "1");
+
+        // Attempt 2: reconnect from persisted LSN 50 and apply once.
+        let mut sub2 = connect_sub(port).await?;
+        sub2.resume_from(after_err.applied_lsn);
+        sub2
+          .start_replication(after_err.applied_lsn)
+          .await
+          .map_err(io_err)?;
+        let mut sink2 = new_sink(&fx, rel_id, after_err);
+        sink2.set_session_replication_role(true).await?;
+        cold_pin(|| sub2.run(&mut sink2, &abort))
+          .await
+          .map_err(io_err)?;
+        assert_eq!(sub2.applied_lsn(), 90);
+        assert_feedback_lsn(sub2.applied_lsn(), 90);
+        drop(sink2);
+
+        let final_sync = load_sync(&fx, rel_id)
+          .await?
+          .ok_or("missing final persisted sync state")?;
+        assert_eq!(final_sync.applied_lsn, 90);
+        let row_li =
+          cold_pin(|| run_sql(&mut fx.session, "SELECT id, v FROM t ORDER BY id")).await?;
+        assert_eq!(row_li.len(), 2);
+        assert_eq!(cell_txt(&row_li[0], 0), "1");
+        assert_eq!(cell_txt(&row_li[1], 0), "2");
+        assert_eq!(cell_txt(&row_li[1], 1), "20");
+        Ok::<(), Box<dyn error::Error>>(())
+      });
+
+      let (_, ()) = timeout(Duration::from_secs(15), async {
+        hio::try_join(server, async { client.await.map_err(io_err) }).await
+      })
+      .await
+      .map_err(|_| io::Error::other("r13p3 live test timed out"))??;
+
+      let logged = log.borrow();
+      assert_eq!(logged.start_query_li.len(), 2);
+      assert!(
+        logged.start_query_li[0].contains("0/00000032"),
+        "first START_REPLICATION should start at 0/00000032, got {}",
+        logged.start_query_li[0]
+      );
+      assert!(
+        logged.start_query_li[1].contains("0/00000032"),
+        "reconnect START_REPLICATION should restart at 0/00000032, got {}",
+        logged.start_query_li[1]
+      );
+      assert_eq!(logged.status_lsn_li, vec![(50, 50, 50), (90, 90, 90)]);
       Ok(())
-    };
-
-    let client = async {
-      let persisted = load_sync(&fx, rel_id)
-        .await?
-        .ok_or("missing persisted sync state")?;
-      assert_eq!(persisted.applied_lsn, 50);
-
-      // Attempt 1: interrupted by unnegotiated CommitPrepared mid-transaction.
-      let mut sub1 = connect_sub(port).await?;
-      sub1.resume_from(persisted.applied_lsn);
-      sub1
-        .start_replication(persisted.applied_lsn)
-        .await
-        .map_err(io_err)?;
-      let mut sink1 = new_sink(&fx, rel_id, persisted.clone());
-      sink1.set_session_replication_role(true).await?;
-      let abort = AbortSource::new().token();
-      let res1 = sub1.run(&mut sink1, &abort).await;
-      match res1 {
-        Err(err) => assert!(
-          err.to_string().contains("protocol"),
-          "expected protocol failure from CommitPrepared, got {err}"
-        ),
-        Ok(()) => assert!(
-          res1.is_err(),
-          "unnegotiated CommitPrepared must fail live stream"
-        ),
-      }
-      assert_eq!(sub1.applied_lsn(), 50);
-      assert_feedback_lsn(sub1.applied_lsn(), 50);
-      drop(sink1);
-
-      // Persisted state and table rows must remain at baseline.
-      let after_err = load_sync(&fx, rel_id)
-        .await?
-        .ok_or("missing persisted sync state after disconnect")?;
-      assert_eq!(after_err.applied_lsn, 50);
-      let row_li = run_sql(&mut fx.session, "SELECT id, v FROM t ORDER BY id").await?;
-      assert_eq!(row_li.len(), 1);
-      assert_eq!(cell_txt(&row_li[0], 0), "1");
-
-      // Attempt 2: reconnect from persisted LSN 50 and apply once.
-      let mut sub2 = connect_sub(port).await?;
-      sub2.resume_from(after_err.applied_lsn);
-      sub2
-        .start_replication(after_err.applied_lsn)
-        .await
-        .map_err(io_err)?;
-      let mut sink2 = new_sink(&fx, rel_id, after_err);
-      sink2.set_session_replication_role(true).await?;
-      sub2.run(&mut sink2, &abort).await.map_err(io_err)?;
-      assert_eq!(sub2.applied_lsn(), 90);
-      assert_feedback_lsn(sub2.applied_lsn(), 90);
-      drop(sink2);
-
-      let final_sync = load_sync(&fx, rel_id)
-        .await?
-        .ok_or("missing final persisted sync state")?;
-      assert_eq!(final_sync.applied_lsn, 90);
-      let row_li = run_sql(&mut fx.session, "SELECT id, v FROM t ORDER BY id").await?;
-      assert_eq!(row_li.len(), 2);
-      assert_eq!(cell_txt(&row_li[0], 0), "1");
-      assert_eq!(cell_txt(&row_li[1], 0), "2");
-      assert_eq!(cell_txt(&row_li[1], 1), "20");
-      Ok::<(), Box<dyn error::Error>>(())
-    };
-
-    let (_, ()) = timeout(Duration::from_secs(15), async {
-      hio::try_join(server, async { client.await.map_err(io_err) }).await
     })
-    .await
-    .map_err(|_| io::Error::other("r13p3 live test timed out"))??;
-
-    let logged = log.borrow();
-    assert_eq!(logged.start_query_li.len(), 2);
-    assert!(
-      logged.start_query_li[0].contains("0/00000032"),
-      "first START_REPLICATION should start at 0/00000032, got {}",
-      logged.start_query_li[0]
-    );
-    assert!(
-      logged.start_query_li[1].contains("0/00000032"),
-      "reconnect START_REPLICATION should restart at 0/00000032, got {}",
-      logged.start_query_li[1]
-    );
-    assert_eq!(logged.status_lsn_li, vec![(50, 50, 50), (90, 90, 90)]);
-    Ok(())
-  }
-  .await;
-  body.map_err(io_err)
+    .await;
+    body.map_err(io_err)
+  }))
 }

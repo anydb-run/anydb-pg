@@ -440,10 +440,7 @@ pub(super) async fn exec_drop_function<B: KvStore + Clone + 'static>(
       );
     }
     if let Some(prev_meta) = c_func {
-      let scope = engine.plugin_scope(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-      );
+      let scope = engine.plugin_scope_for_tenant(auth.tenant_id, DatabaseId::new(auth.db_id.get()));
       let prev_loaded = engine.plugin.host.c_func_record_of(
         OrgId::new(auth.tenant_id.get()),
         DatabaseId::new(auth.db_id.get()),

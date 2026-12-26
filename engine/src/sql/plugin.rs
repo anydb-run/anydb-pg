@@ -4,16 +4,13 @@ use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::*;
-use crate::{
-  engine::OrgId,
-  plugin_txn::{commit_plugin_state, revert_plugin_undo_mem},
-};
+use crate::plugin_txn::{commit_plugin_state, revert_plugin_undo_mem};
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Database scope owned by this authenticated session.
   pub(super) fn plugin_scope(&self) -> PluginScope {
-    self.engine.plugin_scope(
-      OrgId::new(self.identity.auth.tenant_id.get()),
+    self.engine.plugin_scope_for_tenant(
+      self.identity.auth.tenant_id,
       DatabaseId::new(self.identity.auth.db_id.get()),
     )
   }

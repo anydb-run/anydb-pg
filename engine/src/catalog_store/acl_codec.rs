@@ -1,79 +1,77 @@
-//! Binary codecs for extended table ACLs (with grant option + grantor),
-//! non-table object ACLs, and non-table object owners.
+//! `icode` codecs for table/object ACL grants and object ownership records.
 
 use anydb_base::{RoleId, TableId};
 
-use super::wire::{Reader, corrupt, put_len, put_u32, put_u64};
+use super::codec::corrupt;
 use crate::{
   Result,
   engine::{ObjAclKind, ObjAclPayload, ObjOwnerPayload, TableAclGrant, TableAclPayload},
 };
 
-pub(super) fn encode_grant_li(w: &mut Vec<u8>, grant_li: &[TableAclGrant]) {
-  put_len(w, grant_li.len());
-  for grant in grant_li {
-    put_u64(w, grant.role_id.get());
-    put_u32(w, u32::from(grant.bits));
-    put_u32(w, u32::from(grant.grant_option_bits));
-    put_u64(w, grant.grantor.get());
+#[derive(Debug, Default, icode::Encode, icode::Decode)]
+pub(super) struct AclGrantWire(pub u64, pub u16, pub u16, #[icode(default)] pub u64);
+
+pub(super) type TableAclWire = (u64, Vec<AclGrantWire>);
+pub(super) type ObjAclWire = (u8, u64, Vec<AclGrantWire>);
+pub(super) type ObjOwnerWire = (u8, u64, u64);
+
+fn to_grants(li: &[TableAclGrant]) -> Vec<AclGrantWire> {
+  li.iter()
+    .map(|g| {
+      AclGrantWire(
+        g.role_id.get(),
+        g.bits,
+        g.grant_option_bits,
+        g.grantor.get(),
+      )
+    })
+    .collect()
+}
+
+fn from_grants(li: Vec<AclGrantWire>) -> Vec<TableAclGrant> {
+  li.into_iter()
+    .map(|g| TableAclGrant {
+      role_id: RoleId::new(g.0),
+      bits: g.1,
+      grant_option_bits: g.2 & g.1,
+      grantor: RoleId::new(g.3),
+    })
+    .collect()
+}
+
+pub(super) fn table_acl_to_wire(a: &TableAclPayload) -> TableAclWire {
+  (a.table_id.get(), to_grants(&a.grant_li))
+}
+
+pub(super) fn table_acl_from_wire((tid, li): TableAclWire) -> TableAclPayload {
+  TableAclPayload {
+    table_id: TableId::new(tid),
+    grant_li: from_grants(li),
   }
 }
 
-pub(super) fn decode_grant_li(r: &mut Reader<'_>) -> Result<Vec<TableAclGrant>> {
-  let grant_cnt = r.bounded_len(24)?;
-  let mut grant_li = Vec::with_capacity(grant_cnt);
-  for _ in 0..grant_cnt {
-    let role_id = RoleId::new(r.u64()?);
-    let bits = u16::try_from(r.u32()?).map_err(|_| corrupt("invalid acl bits"))?;
-    let grant_option_bits =
-      u16::try_from(r.u32()?).map_err(|_| corrupt("invalid acl grant option bits"))? & bits;
-    let grantor = RoleId::new(r.u64()?);
-    grant_li.push(TableAclGrant {
-      role_id,
-      bits,
-      grant_option_bits,
-      grantor,
-    });
-  }
-  Ok(grant_li)
+pub(super) fn obj_acl_to_wire(a: &ObjAclPayload) -> ObjAclWire {
+  (a.kind.tag(), a.obj_id, to_grants(&a.grant_li))
 }
 
-pub(super) fn decode_table_acl_v2(r: &mut Reader<'_>) -> Result<TableAclPayload> {
-  let table_id = TableId::new(r.u64()?);
-  let grant_li = decode_grant_li(r)?;
-  Ok(TableAclPayload { table_id, grant_li })
-}
-
-pub(super) fn encode_obj_acl_body(w: &mut Vec<u8>, acl: &ObjAclPayload) {
-  w.push(acl.kind.tag());
-  put_u64(w, acl.obj_id);
-  encode_grant_li(w, &acl.grant_li);
-}
-
-pub(super) fn decode_obj_acl(r: &mut Reader<'_>) -> Result<ObjAclPayload> {
-  let kind = ObjAclKind::from_tag(r.u8()?).ok_or_else(|| corrupt("invalid object acl kind"))?;
-  let obj_id = r.u64()?;
-  let grant_li = decode_grant_li(r)?;
+pub(super) fn obj_acl_from_wire((k, id, li): ObjAclWire) -> Result<ObjAclPayload> {
+  let kind = ObjAclKind::from_tag(k).ok_or_else(|| corrupt("invalid object acl kind"))?;
   Ok(ObjAclPayload {
     kind,
-    obj_id,
-    grant_li,
+    obj_id: id,
+    grant_li: from_grants(li),
   })
 }
 
-pub(super) fn encode_obj_owner_body(w: &mut Vec<u8>, owner: &ObjOwnerPayload) {
-  w.push(owner.kind.tag());
-  put_u64(w, owner.obj_id);
-  put_u64(w, owner.owner_role_id.get());
+pub(super) fn obj_owner_to_wire(o: &ObjOwnerPayload) -> ObjOwnerWire {
+  (o.kind.tag(), o.obj_id, o.owner_role_id.get())
 }
 
-pub(super) fn decode_obj_owner(r: &mut Reader<'_>) -> Result<ObjOwnerPayload> {
-  let kind = ObjAclKind::from_tag(r.u8()?).ok_or_else(|| corrupt("invalid object owner kind"))?;
-  let obj_id = r.u64()?;
-  let owner_role_id = RoleId::new(r.u64()?);
+pub(super) fn obj_owner_from_wire((k, id, owner): ObjOwnerWire) -> Result<ObjOwnerPayload> {
+  let kind = ObjAclKind::from_tag(k).ok_or_else(|| corrupt("invalid object owner kind"))?;
   Ok(ObjOwnerPayload {
     kind,
-    obj_id,
-    owner_role_id,
+    obj_id: id,
+    owner_role_id: RoleId::new(owner),
   })
 }

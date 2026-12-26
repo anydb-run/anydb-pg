@@ -5,7 +5,8 @@ use std::{error, rc::Rc};
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::CatalogInvalidation;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, PgOrgAuth, PgTenantDestroy, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, PgOrgAuth, PgTenantDestroy, RuntimeInvalidation,
+  auth::try_auth_lookup,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error, TenantDestroySpi};
@@ -42,7 +43,9 @@ fn tenant_destroy_spi_drains_databases_and_recovers_reclaim() -> TestResult {
 
     let mut victim_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(victim.clone(), vdb.clone(), vrole).identity,
+      try_auth_lookup(victim.clone(), vdb.clone(), vrole)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let abort = AbortSource::new();
     victim_sess
@@ -106,8 +109,12 @@ fn tenant_destroy_spi_drains_databases_and_recovers_reclaim() -> TestResult {
         .is_some(),
       "sibling tenant database must remain intact"
     );
-    let mut keeper_sess =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(keeper, kdb, krole).identity);
+    let mut keeper_sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(keeper, kdb, krole)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     keeper_sess
       .execute_simple("SELECT 1", TimeoutBudget::empty(), &abort.token())
       .await

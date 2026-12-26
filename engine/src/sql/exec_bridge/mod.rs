@@ -1,4 +1,4 @@
-//! Unified query execution and `EXPLAIN` bridge over `PushdownSplitter` + `anydb_exec`.
+//! Unified query execution and `EXPLAIN` bridge over `anydb_exec`.
 //!
 //! Every `SELECT` statement, subquery, `LATERAL`, `GROUPING SETS`, `WINDOW`,
 //! recursive CTE, `TableFunc`, `ViewScan`, `SysViewScan`, and `EXPLAIN [ANALYZE | SCAN]`
@@ -19,15 +19,12 @@ use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
 use anydb_exec::{
   AnalyzeExec, ChunkRowsExec, Compiler, CteStateMap, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow,
   Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder, OuterRowCell,
-  PhysExec, PointGetExec, Predicate, RowChunkSource, ScalarExpr, ScanExec, SlotValue, SysEvalHost,
-  SysScanExec, TableFuncExec, TableFuncSpec, TableRangeLi, TableScanExec, ValuesExec,
+  PhysExec, PointGetExec, Predicate, RowChunkSource, ScalarExpr, ScanExec, ScanStat, SlotValue,
+  SysEvalHost, SysScanExec, TableFuncExec, TableFuncSpec, TableRangeLi, TableScanExec, ValuesExec,
   dialect_policy, eval_expr_env, ext_srf_out_ty, table_func_out_ty,
 };
 use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprIr, ExprNode, FuncId};
 use anydb_fts::store::{GinStore, KvGinStore};
-use anydb_fts_core::{
-  TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsquery, websearch_to_tsquery,
-};
 use anydb_gen::{
   ExplainName, ExplainOption, ExplainStat, NodeStat, RelationName, ScanExplain, explain,
 };
@@ -48,8 +45,7 @@ use anydb_plan::{
   Assignment, BindContext, Error as PlanError, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
   Slot, StmtKind, SysViewScanNode, SystemColumn, TableFunc,
   opt::{
-    AnalyzePlan, IndexPredicate, IndexProbe, LeafPushdown, OptimizerPipeline, PushdownPlan,
-    PushdownSplitter, ScanRuntimeStat, SplitterCtx, elide_conjunct, prune_columns,
+    AnalyzePlan, IndexPredicate, IndexProbe, OptimizerPipeline, elide_conjunct, prune_columns,
     prune_columns_narrow_filters,
   },
 };
@@ -60,6 +56,9 @@ use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::{JoinKind as AstJoinKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
 use anydb_tenant::CAP_TENANT_ADMIN;
+use fts_kernel::{
+  TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsquery, websearch_to_tsquery,
+};
 use hio_sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -96,7 +95,6 @@ mod priv_check;
 mod range;
 mod row;
 mod scalar_cache;
-mod splitter_ctx;
 mod sql_srf;
 mod stats;
 mod stream;

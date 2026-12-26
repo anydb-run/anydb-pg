@@ -8,7 +8,7 @@ use std::{error, rc::Rc};
 use anydb_base::{DatabaseId, OrgId, TimeoutCeiling, Tso};
 use anydb_cdc::{InvalidationKey, WatchPayload};
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, PgOrgAuth, RuntimeInvalidation, auth::try_auth_lookup,
 };
 use anydb_spi_tenant::Error;
 use hio::MockRuntime;
@@ -32,7 +32,9 @@ fn cross_node_revoke_updates_auth_across_sys_and_pg_domains() -> TestResult {
       .await?;
     let mut admin_a = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(
       &mut admin_a,
@@ -117,7 +119,9 @@ fn drop_recreate_database_updates_pg_generation_and_blocks_stale_drop() -> TestR
       .await?;
     let mut admin_a = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(org.clone(), db, admin_role).identity,
+      try_auth_lookup(org.clone(), db, admin_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(&mut admin_a, "CREATE DATABASE site_db;").await?;
     let _ = drain_after_commit(&mut instance).await?;

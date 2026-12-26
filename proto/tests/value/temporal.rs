@@ -354,3 +354,70 @@ fn temporal_and_extension_binary_decode() {
   let expected = JsonbDoc::from_json_str("{}").unwrap();
   assert_eq!(body, expected.as_ref());
 }
+
+#[test]
+fn ex2_12_temporal_wire_guards_trailing_dot_and_sentinels() {
+  let mut buf = DecodeBuf::new();
+
+  // AR101_05: trailing `.` without fractional digits must fail closed.
+  for bad_ts in [
+    &b"2024-01-01 00:00:00."[..],
+    b"2024-01-01T00:00:00.",
+    b"2024-01-01 00:00:00.+08",
+  ] {
+    assert!(matches!(
+      buf.decode_text(SqlType::Timestamp, bad_ts),
+      Err(ProtoError::BadValue("timestamp"))
+    ));
+    assert!(matches!(
+      buf.decode_text(SqlType::TimestampTz, bad_ts),
+      Err(ProtoError::BadValue("timestamptz"))
+    ));
+  }
+  assert!(matches!(
+    buf.decode_text(SqlType::Time, b"12:34:56."),
+    Err(ProtoError::BadValue("time"))
+  ));
+
+  // Zero year and bad time zone offsets fail closed.
+  assert!(matches!(
+    buf.decode_text(SqlType::Date, b"0000-01-01"),
+    Err(ProtoError::BadValue("date"))
+  ));
+  assert!(matches!(
+    buf.decode_text(SqlType::TimeTz, b"01:02:03+25:00"),
+    Err(ProtoError::BadValue("time zone offset"))
+  ));
+
+  // Text and binary infinity sentinels map consistently to `Unsupported`.
+  assert!(matches!(
+    buf.decode_text(SqlType::Date, b"infinity"),
+    Err(ProtoError::Unsupported("date", "infinity"))
+  ));
+  assert!(matches!(
+    buf.decode_text(SqlType::Timestamp, b"-infinity"),
+    Err(ProtoError::Unsupported("timestamp", "infinity"))
+  ));
+  assert!(matches!(
+    buf.decode_text(SqlType::TimestampTz, b"+infinity"),
+    Err(ProtoError::Unsupported("timestamptz", "infinity"))
+  ));
+  assert!(matches!(
+    buf.decode_binary(SqlType::Timestamp, &i64::MIN.to_be_bytes()),
+    Err(ProtoError::Unsupported("timestamp", "infinity"))
+  ));
+  assert!(matches!(
+    buf.decode_binary(SqlType::TimestampTz, &i64::MAX.to_be_bytes()),
+    Err(ProtoError::Unsupported("timestamp", "infinity"))
+  ));
+  assert!(matches!(
+    buf.decode_binary(SqlType::Timestamp, &[0_u8; 4]),
+    Err(ProtoError::Eof { need: 8, got: 4 })
+  ));
+
+  // Interval overflow is rejected rather than wrapping.
+  assert!(matches!(
+    buf.decode_text(SqlType::Interval, b"9223372036854775807 years"),
+    Err(ProtoError::BadValue("interval"))
+  ));
+}

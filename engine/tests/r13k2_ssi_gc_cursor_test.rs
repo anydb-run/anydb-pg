@@ -19,7 +19,7 @@ use anydb_index::Handle;
 use anydb_mock_kv::MockKvCluster;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   instance::infra::{
     SSI_GC_TICK_PAGE_MAX, SsiGcCursor, gc_ssi_epoch_tick, gc_ssi_epoch_tick_with_page_max,
   },
@@ -106,7 +106,9 @@ async fn template_table_meta(cfg: &AnyDbConfig) -> Result<TableMeta, Box<dyn err
     .await?;
   let mut session = EmbedSqlSession::new(
     Rc::clone(&engine),
-    auth_lookup(org.clone(), db.clone(), role).identity,
+    try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
   );
   let abort = AbortSource::new();
   session

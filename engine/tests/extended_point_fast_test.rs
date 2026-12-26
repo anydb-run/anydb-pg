@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
 use anydb_spi_kv::{KvErr, KvStore};
@@ -57,7 +57,9 @@ async fn setup_kv() -> Result<
   let (org, db, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, db, role).identity;
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let mut session = EmbedSqlSession::new(engine, auth);
   let budget = TimeoutBudget::empty();
   let abort = AbortSource::new().token();
@@ -268,7 +270,9 @@ async fn setup_fault_kv() -> Result<
   let (org, db, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, db, role).identity;
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   let peer = EmbedSqlSession::new(engine, auth);
   let budget = TimeoutBudget::empty();
@@ -390,8 +394,7 @@ fn implicit_extended_point_update_retries_conflicts_and_preserves_pipeline_seman
     )?;
 
     // 1. Implicit single-statement extended UPDATE takes the optimistic path
-    // (0 pessimistic row locks when uncontended; R2L8_01 adds 1 commit-time
-    // shared lock + 1 batch_get on `table_ddl_fence_key`).
+    // (0 row locks and 0 `table_ddl_fence_key` reads/locks when uncontended).
     metric.reset();
     let upd_a: [Option<&[u8]>; 2] = [Some(b"va"), Some(b"k1")];
     sql(session.begin_simple_batch(budget, &abort).await)?;
@@ -409,8 +412,8 @@ fn implicit_extended_point_update_retries_conflicts_and_preserves_pipeline_seman
     );
     assert_eq!(
       metric.lock_req_cnt.get(),
-      1,
-      "uncontended implicit extended UPDATE should acquire only 1 commit-time table_ddl_fence_key shared lock"
+      0,
+      "uncontended implicit extended UPDATE should acquire 0 locks under SchemaValidator"
     );
     assert_eq!(
       metric
@@ -419,8 +422,8 @@ fn implicit_extended_point_update_retries_conflicts_and_preserves_pipeline_seman
         .iter()
         .filter(|key| key.len() == 12 && key.starts_with(b"t") && key.ends_with(b"_s\x01"))
         .count(),
-      1,
-      "uncontended implicit extended UPDATE should read table_ddl_fence_key once at commit"
+      0,
+      "uncontended implicit extended UPDATE should read 0 table_ddl_fence_key entries at commit"
     );
 
     // 2. Conflict on optimistic commit and pessimistic lock retries cleanly.

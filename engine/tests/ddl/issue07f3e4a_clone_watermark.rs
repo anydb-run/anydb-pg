@@ -5,14 +5,14 @@ use std::rc::Rc;
 use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::autoid_key;
-use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all};
 use support::SimEngine;
 
-use crate::{statement as pl_sql, support};
+use crate::{probe_store, statement as pl_sql, support};
 
 type TestResult = Result<(), String>;
 
@@ -76,7 +76,9 @@ fn hot_core_clone_keeps_the_source_durable_watermark() -> TestResult {
     let tpl_id = tpl.db_id;
     let mut tpl_sess = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(org.clone(), tpl.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), tpl.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(&mut tpl_sess, "CREATE SEQUENCE hot_seq").await?;
     assert_eq!(
@@ -91,7 +93,9 @@ fn hot_core_clone_keeps_the_source_durable_watermark() -> TestResult {
     let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
     let mut b_sess = EmbedSqlSession::new(
       node_b,
-      auth_lookup(org.clone(), tpl.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), tpl.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let from_b: i64 = cell_str(&mut b_sess, "SELECT nextval('hot_seq')")
       .await?
@@ -106,7 +110,9 @@ fn hot_core_clone_keeps_the_source_durable_watermark() -> TestResult {
 
     let mut a_sess = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(org.clone(), site0, role.clone()).identity,
+      try_auth_lookup(org.clone(), site0, role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(&mut a_sess, "CREATE DATABASE dst_hot TEMPLATE tpl_hot").await?;
     let dst = node_a
@@ -118,8 +124,12 @@ fn hot_core_clone_keeps_the_source_durable_watermark() -> TestResult {
       .into_iter()
       .find(|db| db.name.as_str() == "dst_hot")
       .ok_or("missing cloned dst_hot")?;
-    let mut dst_sess =
-      EmbedSqlSession::new(Rc::clone(&node_a), auth_lookup(org, dst, role).identity);
+    let mut dst_sess = EmbedSqlSession::new(
+      Rc::clone(&node_a),
+      try_auth_lookup(org, dst, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let from_dst: i64 = cell_str(&mut dst_sess, "SELECT nextval('hot_seq')")
       .await?
       .ok_or("missing cloned nextval")?
@@ -155,7 +165,9 @@ fn hot_core_serial_clone_keeps_the_identity_watermark() -> TestResult {
     let tpl_id = tpl.db_id;
     let mut tpl_sess = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(org.clone(), tpl.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), tpl.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(
       &mut tpl_sess,
@@ -168,7 +180,9 @@ fn hot_core_serial_clone_keeps_the_identity_watermark() -> TestResult {
     let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
     let mut b_sess = EmbedSqlSession::new(
       node_b,
-      auth_lookup(org.clone(), tpl.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), tpl.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(&mut b_sess, "INSERT INTO hot_ser (v) VALUES (3), (4), (5);").await?;
 
@@ -206,7 +220,9 @@ fn hot_core_serial_clone_keeps_the_identity_watermark() -> TestResult {
 
     let mut a_sess = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(org.clone(), site0, role.clone()).identity,
+      try_auth_lookup(org.clone(), site0, role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(&mut a_sess, "CREATE DATABASE dst_ser TEMPLATE tpl_ser").await?;
     let dst = node_a
@@ -218,8 +234,12 @@ fn hot_core_serial_clone_keeps_the_identity_watermark() -> TestResult {
       .into_iter()
       .find(|db| db.name.as_str() == "dst_ser")
       .ok_or("missing cloned dst_ser")?;
-    let mut dst_sess =
-      EmbedSqlSession::new(Rc::clone(&node_a), auth_lookup(org, dst, role).identity);
+    let mut dst_sess = EmbedSqlSession::new(
+      Rc::clone(&node_a),
+      try_auth_lookup(org, dst, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let cloned_id: i64 = cell_str(
       &mut dst_sess,
       "INSERT INTO hot_ser (v) VALUES (6) RETURNING id",
@@ -258,7 +278,9 @@ fn cold_core_clone_inherits_the_durable_watermark() -> TestResult {
     let tpl_id = tpl.db_id;
     let mut tpl_sess = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(org.clone(), tpl.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), tpl.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(&mut tpl_sess, "CREATE SEQUENCE cold_seq").await?;
     assert_eq!(
@@ -275,7 +297,9 @@ fn cold_core_clone_inherits_the_durable_watermark() -> TestResult {
     let node_c = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
     let mut c_sess = EmbedSqlSession::new(
       Rc::clone(&node_c),
-      auth_lookup(org.clone(), site0, role.clone()).identity,
+      try_auth_lookup(org.clone(), site0, role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(&mut c_sess, "CREATE DATABASE dst_cold TEMPLATE tpl_cold").await?;
     let dst = node_c
@@ -287,7 +311,12 @@ fn cold_core_clone_inherits_the_durable_watermark() -> TestResult {
       .into_iter()
       .find(|db| db.name.as_str() == "dst_cold")
       .ok_or("missing cloned dst_cold")?;
-    let mut dst_sess = EmbedSqlSession::new(node_c, auth_lookup(org, dst, role).identity);
+    let mut dst_sess = EmbedSqlSession::new(
+      node_c,
+      try_auth_lookup(org, dst, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let from_dst: i64 = cell_str(&mut dst_sess, "SELECT nextval('cold_seq')")
       .await?
       .ok_or("missing cold cloned nextval")?
@@ -306,7 +335,12 @@ fn clone_multi_table_uses_bounded_paged_scan() -> TestResult {
   let rt = MockRuntime::new().map_err(|e| e.to_string())?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let node = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
+    let cluster = MockKvCluster::new();
+    let codec = support::resolve_keyspace(&cluster, &cfg).map_err(|e| e.to_string())?;
+    let (store, metric) = probe_store::ProbeStore::new(cluster.scoped(codec.clone()));
+    let node = Rc::new(
+      EngineCtx::from_backend_with_keyspace(store, codec, &cfg).map_err(|e| e.to_string())?,
+    );
     let (org, site0, role) = node
       .seed("pg3_03_paged", "site0", "admin", TimeoutCeiling::default())
       .await
@@ -315,10 +349,10 @@ fn clone_multi_table_uses_bounded_paged_scan() -> TestResult {
       .create_database(OrgId::new(org.tenant_id), "tpl_paged", role.role_id)
       .await
       .map_err(|e| e.to_string())?;
-    let mut tpl_sess = EmbedSqlSession::new(
-      Rc::clone(&node),
-      auth_lookup(org.clone(), tpl, role.clone()).identity,
-    );
+    let tpl_auth = try_auth_lookup(org.clone(), tpl, role.clone())
+      .map_err(|e| e.to_string())?
+      .identity;
+    let mut tpl_sess = EmbedSqlSession::new(Rc::clone(&node), tpl_auth);
     exec_all(
       &mut tpl_sess,
       "CREATE TABLE big_a (id int4 PRIMARY KEY, pad text);\
@@ -328,18 +362,17 @@ fn clone_multi_table_uses_bounded_paged_scan() -> TestResult {
     )
     .await?;
 
-    let scans_before = node.kv_backend().inner_store().scan_limit_li().len();
-    let mut admin_sess = EmbedSqlSession::new(
-      Rc::clone(&node),
-      auth_lookup(org.clone(), site0, role.clone()).identity,
-    );
+    metric.reset();
+    let admin_auth = try_auth_lookup(org.clone(), site0, role.clone())
+      .map_err(|e| e.to_string())?
+      .identity;
+    let mut admin_sess = EmbedSqlSession::new(Rc::clone(&node), admin_auth);
     exec_all(
       &mut admin_sess,
       "CREATE DATABASE dst_paged TEMPLATE tpl_paged",
     )
     .await?;
-    let all_limits = node.kv_backend().inner_store().scan_limit_li();
-    let clone_limits = &all_limits[scans_before..];
+    let clone_limits = metric.base_scan_limit_li.borrow().clone();
     assert!(
       clone_limits.len() >= 2,
       "expected paged table scan during template clone, got {clone_limits:?}"
@@ -358,7 +391,10 @@ fn clone_multi_table_uses_bounded_paged_scan() -> TestResult {
       .into_iter()
       .find(|db| db.name.as_str() == "dst_paged")
       .ok_or("missing cloned dst_paged")?;
-    let mut dst_sess = EmbedSqlSession::new(node, auth_lookup(org, dst, role).identity);
+    let dst_auth = try_auth_lookup(org, dst, role)
+      .map_err(|e| e.to_string())?
+      .identity;
+    let mut dst_sess = EmbedSqlSession::new(node, dst_auth);
     assert_eq!(
       cell_str(&mut dst_sess, "SELECT count(*) FROM big_a")
         .await?

@@ -645,19 +645,6 @@ pub fn try_session_identity(
   })
 }
 
-/// Builds the shared identity of one catalog role.
-///
-/// Panics if `tenant.tenant_id == 0` or `role.role_id == 0`.
-#[must_use]
-pub fn session_identity(
-  tenant: &TenantMeta,
-  database: &DatabaseMeta,
-  role: &PgRoleRecord,
-) -> SessionIdentity {
-  try_session_identity(tenant, database, role)
-    .expect("session_identity requires non-zero tenant_id and role_id")
-}
-
 /// Builds one resolved login from catalog descriptors, rejecting zero tenant or role identifiers.
 pub fn try_auth_lookup(
   tenant: TenantMeta,
@@ -679,15 +666,6 @@ pub fn try_auth_lookup(
     db_cap: database.max_conn,
     role_cap: role_cap_from_conn_limit(role.conn_limit),
   })
-}
-
-/// Builds one resolved login from catalog descriptors.
-///
-/// Panics if `tenant.tenant_id == 0` or `role.role_id == 0`.
-#[must_use]
-pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: PgRoleRecord) -> AuthLookup {
-  try_auth_lookup(tenant, database, role)
-    .expect("auth_lookup requires non-zero tenant_id and role_id")
 }
 
 /// Converts one protocol-neutral login error back into a wire diagnostic.

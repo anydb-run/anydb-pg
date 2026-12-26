@@ -144,11 +144,8 @@ mod transition;
 pub(crate) use plan::{
   FlatStreamOut, compile_plan_rc_with_spi, execute_query_plan, execute_query_plan_rc,
   execute_query_plan_with_cte, execute_select_into_flat_or_rows, prepare_exec_host,
-  split_plan_leaves,
 };
 pub(crate) use transition::transition_scan_exec;
-
-pub(crate) use super::ctx_key::pushdown_index_range;
 
 /// Returns the default spill directory for executor operators, creating it once per core.
 pub(crate) fn exec_spill_dir() -> PathBuf {
@@ -182,7 +179,7 @@ pub(super) struct PlanCompileCfg<B: KvStore + Clone + 'static> {
   /// GIN candidates and the conjuncts they fully cover.
   pub(super) gin: GinPushdown,
   /// Shared scan runtime counter sink, when the caller collects it.
-  pub(super) scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
+  pub(super) scan_stat: Option<Rc<RefCell<ScanStat>>>,
   /// Enclosing row stack when the plan is itself a correlated subquery.
   pub(super) outer: Option<OuterRowCell>,
   /// Pre-evaluated async `LANGUAGE sql` SRF outputs keyed by `TableFunc` node ID.

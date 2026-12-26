@@ -8,7 +8,7 @@ use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::try_auth_lookup,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_kv::KvStore;
@@ -75,7 +75,9 @@ fn warm_autocommit_dml_skips_table_lock_writes_and_keeps_one_pc() -> TestResult 
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let auth = auth_lookup(org, database, role).identity;
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut locker = EmbedSqlSession::new(Rc::clone(&engine), auth);
 

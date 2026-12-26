@@ -13,9 +13,6 @@ use anydb_spi_kv::KvStore;
 
 use super::{prelude::*, range::SecondaryIndexPick, *};
 
-/// Inclusive-start / exclusive-end index key range bytes.
-pub(super) type IndexKeySpan = (Vec<u8>, Vec<u8>);
-
 /// Inputs for building a secondary-index executor in covering or lookup mode.
 pub(super) struct SecondaryIndexExecCfg<'a, B: KvStore + Clone + 'static> {
   pub(super) store: TableStore,
@@ -28,7 +25,6 @@ pub(super) struct SecondaryIndexExecCfg<'a, B: KvStore + Clone + 'static> {
   pub(super) sys_col_li: &'a [SystemColumn],
   pub(super) has_lock: bool,
   pub(super) allow_covering: bool,
-  pub(super) pushdown_range: Option<IndexKeySpan>,
   pub(super) hint: Option<SecondaryIndexPick>,
   pub(super) residual: Option<Predicate>,
 }
@@ -75,9 +71,6 @@ pub(super) fn build_secondary_index_exec<B: KvStore + Clone + 'static>(
   let covering = covering.flatten();
   let mut lookup =
     IndexLookUpExec::from_index(cfg.store, cfg.txn, cfg.index, cfg.projection, cfg.out_ty)?;
-  if let Some((start, stop)) = cfg.pushdown_range {
-    lookup = lookup.with_range(start, stop);
-  }
   if let Some(pick) = cfg.hint {
     lookup = lookup.with_range(pick.start, pick.stop);
     if pick.reverse {

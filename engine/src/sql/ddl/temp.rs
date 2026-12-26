@@ -12,7 +12,6 @@ use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, EngineId, PrincipalId
 
 use super::{prelude::*, storage::drop_table_storage};
 use crate::{
-  auth::SYSTEM_PRINCIPAL_ID,
   cluster::node_id_of_pid,
   engine,
   engine::{temp_schema_id, temp_schema_name},
@@ -75,6 +74,12 @@ pub(crate) async fn sweep_stale_temp_tables<B: KvStore + Clone + 'static>(
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  if org_id.get() == 0 {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "organization id must not be zero",
+    ));
+  }
   let owner_li: Vec<(u32, RoleId)> = {
     let dir = engine.catalog.dir.borrow();
     let mut out: Vec<(u32, RoleId)> = Vec::new();
@@ -110,7 +115,7 @@ pub(crate) async fn sweep_stale_temp_tables<B: KvStore + Clone + 'static>(
     if alive {
       continue;
     }
-    let auth = cleanup_identity(org_id, db_id, role_id);
+    let auth = cleanup_identity(org_id, db_id, role_id)?;
     if let Err(err) = drop_session_temp_tables(engine, &auth, owner, budget).await {
       log::warn!(
         "temporary table reclaim failed for session {owner}: {}",
@@ -121,20 +126,54 @@ pub(crate) async fn sweep_stale_temp_tables<B: KvStore + Clone + 'static>(
   Ok(())
 }
 
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
+  /// Reclaims temporary tables of this database whose owner is gone.
+  pub async fn sweep_stale_temp_tables(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    sweep_stale_temp_tables(self, org_id, db_id, budget).await
+  }
+
+  /// Builds the internal identity used to reclaim temporary tables.
+  pub fn temp_cleanup_identity(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    role_id: RoleId,
+  ) -> PgResult<SessionIdentity> {
+    cleanup_identity(org_id, db_id, role_id)
+  }
+}
+
 /// Internal identity used to reclaim objects no live session owns any more.
-fn cleanup_identity(org_id: OrgId, db_id: DatabaseId, role_id: RoleId) -> SessionIdentity {
-  SessionIdentity {
+fn cleanup_identity(
+  org_id: OrgId,
+  db_id: DatabaseId,
+  role_id: RoleId,
+) -> PgResult<SessionIdentity> {
+  let tenant_id = TenantId::new(org_id.get()).ok_or_else(|| {
+    pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "organization id must not be zero",
+    )
+  })?;
+  let principal_id = PrincipalId::new(role_id.get())
+    .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "role id must not be zero"))?;
+  Ok(SessionIdentity {
     engine_id: EngineId::PG,
-    tenant_id: TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
+    tenant_id,
     tenant_name: Box::from(""),
     db_id: AnydbSpiTypeDatabaseId::new(db_id.get()),
     db_name: Box::from(""),
-    principal_id: PrincipalId::new(role_id.get()).unwrap_or(SYSTEM_PRINCIPAL_ID),
+    principal_id,
     principal_name: Box::from(""),
     is_superuser: true,
     is_system: true,
     can_replicate: false,
     require_tls: false,
     timeout_ceiling_ms: u64::MAX,
-  }
+  })
 }

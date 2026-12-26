@@ -380,10 +380,8 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
       Err((sqlstate, message)) => {
         // Also check plugin-registered functions so a non-trigger plugin function reports
         // `42P17` rather than `42883`.
-        let plugin_scope = engine.plugin_scope(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-        );
+        let plugin_scope =
+          engine.plugin_scope_for_tenant(auth.tenant_id, DatabaseId::new(auth.db_id.get()));
         if let Some(plugin_fn) =
           engine
             .plugin

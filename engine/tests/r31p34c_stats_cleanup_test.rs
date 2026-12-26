@@ -7,7 +7,7 @@ use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::TableMeta;
 use anydb_exec::{TABLE_STAT_COL, delete_stats_table, stats_key};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_tenant::SessionIdentity;
 use hio::MockRuntime;
@@ -49,7 +49,8 @@ async fn setup() -> Result<Fixture, Box<dyn error::Error>> {
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth: SessionIdentity = auth_lookup(org.clone(), database.clone(), role)
+  let auth: SessionIdentity = try_auth_lookup(org.clone(), database.clone(), role)
+    .expect("auth lookup requires non-zero tenant and role ids")
     .identity
     .clone();
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);

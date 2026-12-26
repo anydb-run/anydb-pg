@@ -473,3 +473,37 @@ fn copy_in_explicit_txn_rejects_insert_and_second_copy_duplicate() -> TestResult
     Ok(())
   })
 }
+
+#[test]
+fn copy_in_binary_rejects_bit16_and_bit31_critical_flags() -> TestResult {
+  run_test(|| async {
+    let mut s = new_session().await?;
+    exec_ok(&mut s, "create table cp_flags (id int, txt text)").await?;
+    for critical_flag in [0x0001_0000_u32, 0x8000_0000_u32] {
+      let mut stream = Vec::with_capacity(64);
+      stream.extend_from_slice(pg_copy_wire::PG_COPY_SIGNATURE);
+      stream.extend_from_slice(&critical_flag.to_be_bytes());
+      stream.extend_from_slice(&0_u32.to_be_bytes());
+      push_binary_row(&mut stream, 1, Some("bad"));
+      pg_copy_wire::BinaryWriter::write_trailer(&mut stream);
+      exec_ok(&mut s, "copy cp_flags from stdin (format binary)").await?;
+      let err = data_or_finish_error(
+        &mut s,
+        &stream,
+        &format!("critical binary flag {critical_flag:#x} must fail"),
+      )
+      .await?;
+      assert_eq!(err.sqlstate, "22P04", "{err:?}");
+    }
+    let mut valid = Vec::with_capacity(64);
+    pg_copy_wire::BinaryWriter::write_header_with(&mut valid, 0x0000_0001, &[])
+      .expect("non-critical binary COPY flag should encode");
+    push_binary_row(&mut valid, 7, Some("ok"));
+    pg_copy_wire::BinaryWriter::write_trailer(&mut valid);
+    exec_ok(&mut s, "copy cp_flags from stdin (format binary)").await?;
+    send_copy_in(&mut s, &valid).await?;
+    assert_eq!(finish_copy_in(&mut s).await?, 1);
+    assert_cell(&mut s, "select count(*) from cp_flags", "1").await?;
+    Ok(())
+  })
+}

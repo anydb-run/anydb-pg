@@ -13,9 +13,9 @@ use std::time::Instant;
 use anydb_base::{TimeoutBudget, hlc_to_tso_u64};
 use anydb_catalog::{
   Catalog, CatalogMutation, CatalogNameKind, Error as AnydbCatalogError, ObjHeader, SchemaDiffKind,
-  SchemaPublishReq, SchemaVerState, TableExtList, TableKey, TableMeta, commit_txn_mutations,
-  db_key, gc_task_open_key, is_cas_conflict, meta_name_key, obj_key, oid_key, oid_value,
-  schema_publish_li, schema_ver_key,
+  SchemaPublishReq, SchemaVerState, TableExtList, TableMeta, commit_txn_mutations, db_key,
+  gc_task_open_key, is_cas_conflict, meta_name_key, obj_key, oid_key, oid_value, schema_publish_li,
+  schema_ver_key,
 };
 use anydb_ddl::GcTask;
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
@@ -65,6 +65,7 @@ pub(crate) async fn put_table_with_gc<B: KvStore + Clone + 'static>(
     bump_schema_ver,
     mut task_li,
   } = req;
+  catalog.cache().disable_payload_cache();
   let backend = catalog.backend();
   let db_row_key = db_key(meta.org_id.get(), meta.db_id.get());
   let obj = obj_key(
@@ -74,7 +75,6 @@ pub(crate) async fn put_table_with_gc<B: KvStore + Clone + 'static>(
     meta.table_id.get(),
   );
   let ver_key = schema_ver_key(meta.org_id.get(), meta.db_id.get());
-  let key = TableKey::new(meta.org_id, meta.db_id, meta.schema_id, meta.table_id);
   let max_attempts = if bump_schema_ver {
     SCHEMA_CAS_RETRY_CNT
   } else {
@@ -113,7 +113,6 @@ pub(crate) async fn put_table_with_gc<B: KvStore + Clone + 'static>(
         },
       )));
     }
-    let observed = catalog.cache().observed_epoch(key);
     let obj_header = obj_raw.as_deref().map(ObjHeader::decode).transpose()?;
     let mut current_meta = None;
     let cond = match (expected_table_version, obj_header) {
@@ -221,9 +220,6 @@ pub(crate) async fn put_table_with_gc<B: KvStore + Clone + 'static>(
         for task in &mut task_li {
           task.drop_ts = commit_ts;
         }
-        let _ = catalog
-          .cache()
-          .put_with_ext_if_fresh(meta.clone(), ext_li.clone(), observed);
         return Ok(PutTableGcOutcome {
           commit_ts,
           catalog_epoch: next_epoch,

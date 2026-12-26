@@ -9,7 +9,7 @@ use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{Catalog, NodeLease, node_lease_key};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_kv::KvStore;
 use anydb_store::{row_prefix, ssi_write_key};
@@ -50,7 +50,9 @@ fn infra_tick_reclaims_historical_ssi_epochs_and_keeps_active_window() -> TestRe
       .await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(
       &mut session,

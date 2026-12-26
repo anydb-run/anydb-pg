@@ -5,12 +5,11 @@ use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{ColId, SqlType, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_fts::store::KvGinStore;
-use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
-  cdc_feed::BackgroundCdcFeed, parse_conninfo,
+  AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
+  auth::try_auth_lookup, cdc_feed::BackgroundCdcFeed, parse_conninfo,
 };
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, ExecOutput, OldTuple, PgOutputColumn, PgOutputMsg, PgOutputVersion,
@@ -22,6 +21,7 @@ use anydb_pg_repl::{
   slot_key, snapshot_key,
 };
 use anydb_spi_kv::KvStore;
+use fts_kernel::TsQuery;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 

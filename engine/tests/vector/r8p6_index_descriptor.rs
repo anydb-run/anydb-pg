@@ -10,7 +10,7 @@ use anydb_catalog::{DatabaseMeta, IndexKind, IndexMeta, TableMeta};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, PgRoleRecord, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgRoleRecord, RuntimeInvalidation, auth::try_auth_lookup,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_tenant::TenantMeta;
@@ -21,6 +21,12 @@ use support::{SimEngine, mock_engine};
 use crate::support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+#[derive(Debug, icode::Encode, icode::Decode)]
+enum IndexKindWire {
+  Registered(u8),
+  NonRegistrable,
+}
 
 struct Setup {
   cfg: AnyDbConfig,
@@ -47,7 +53,9 @@ async fn setup(sql: &str) -> Result<Setup, String> {
     .seed("r8p6_org", "r8p6_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|err| format!("seed: {err:?}"))?;
-  let identity = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+  let identity = try_auth_lookup(org.clone(), db.clone(), role.clone())
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity);
   exec(&mut session, sql).await?;
   Ok(Setup {
@@ -301,9 +309,12 @@ fn gin_unknown_tag_and_truncated_payload_are_rejected() -> TestResult {
 fn hnsw_invalid_metric_and_truncated_payload_are_rejected() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
+    let invalid_metric = icode::encode(&IndexKindWire::Registered(0x7f));
+    let mut truncated = icode::encode(&IndexKindWire::Registered(0));
+    truncated.pop();
     for (raw, expect) in [
-      (b"HNS1\x7f".as_slice(), "invalid HNSW metric tag"),
-      (b"HNS1".as_slice(), "invalid HNSW index kind payload"),
+      (invalid_metric.as_slice(), "invalid HNSW metric tag"),
+      (truncated.as_slice(), "invalid HNSW index kind payload"),
     ] {
       let mut setup = setup_hnsw().await?;
       let old_version = table_meta(
@@ -498,7 +509,9 @@ fn valid_child_non_registrable_and_sibling_scope_survive_reload() -> TestResult 
       )
       .await
       .map_err(|err| format!("create db: {err:?}"))?;
-    let other_auth = auth_lookup(setup.org.clone(), other.clone(), setup.role.clone()).identity;
+    let other_auth = try_auth_lookup(setup.org.clone(), other.clone(), setup.role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut other_session = EmbedSqlSession::new(Rc::clone(&setup.engine), other_auth);
     exec(
       &mut other_session,

@@ -12,7 +12,7 @@ use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::hnsw_intent_db_prefix;
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
@@ -289,7 +289,9 @@ fn concurrent_insert_stages_marker_while_flush_holds_index_lock() -> TestResult 
         .map_err(|err| err.to_string())?;
       let org_id = OrgId::new(org.tenant_id);
       let db_id = database.db_id;
-      let auth = auth_lookup(org, database, role).identity;
+      let auth = try_auth_lookup(org, database, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut setup = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
       run_sql(&mut setup, "CREATE EXTENSION IF NOT EXISTS vector").await?;
       run_sql(

@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 use anydb_autoid::AutoIdKey;
 use anydb_base::{OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_cdc::InvalidationKey;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use cdc::{rt, scalar};
 use simple::exec;
 use support::SimEngine;
@@ -32,7 +32,7 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
       .map_err(|err| err.to_string())?;
     let mut tpl_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), tpl_db, role.clone()).identity,
+      try_auth_lookup(org.clone(), tpl_db, role.clone()).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
     exec(
       &mut tpl_sess,
@@ -43,7 +43,7 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
 
     let mut site0_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), site0_db, role.clone()).identity,
+      try_auth_lookup(org.clone(), site0_db, role.clone()).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
     exec(&mut site0_sess, "CREATE DATABASE site_dst TEMPLATE site_tpl").await?;
     let dst_db = engine
@@ -55,7 +55,7 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
       .ok_or("missing site_dst")?;
     let mut dst_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), dst_db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), dst_db.clone(), role.clone()).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
     for expected in ["1", "2"] {
       assert_eq!(
@@ -76,7 +76,7 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
     let node_b = Rc::new(engine.clone_core(&cfg)?);
     let mut node_b_sess = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      auth_lookup(org.clone(), dst_db.clone(), role).identity,
+      try_auth_lookup(org.clone(), dst_db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
     assert_eq!(scalar(&exec(&mut node_b_sess, "SELECT nextval('u_seq')").await?), "9");
     let seq_oid = node_b

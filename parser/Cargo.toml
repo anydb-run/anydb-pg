@@ -17,13 +17,12 @@ workspace = true
 hipstr.workspace = true
 memchr.workspace = true
 anydb_base.workspace = true
-anydb_pg_err.workspace = true
 anydb_sql_ir.workspace = true
-phf = { workspace = true, features = ["macros"] }
 smallvec.workspace = true
 strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 pg_bytea.workspace = true
+pg_sql_lex.workspace = true
 
 [dev-dependencies]
 anydb_catalog.workspace = true

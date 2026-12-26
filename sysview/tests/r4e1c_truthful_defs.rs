@@ -75,11 +75,9 @@ fn index_expr_text_renders_both_stored_forms() {
   let text = index_expr_text(&table, b"id > 0").expect("stored text");
   assert_eq!(text, "id > 0");
 
-  // An `EXPR_MAGIC` prefix enters the plan decoder: an undecodable payload
-  // reports the invalid expression instead of leaking raw bytes as text.
-  let mut raw = anydb_index::EXPR_MAGIC.to_le_bytes().to_vec();
-  raw.push(anydb_index::EXPR_VERSION);
-  raw.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
+  // A binary expression tag prefix enters the plan decoder: an undecodable
+  // payload reports the invalid expression instead of leaking raw bytes as text.
+  let raw = [0x00_u8, 0xFF, 0xFF, 0x00, 0x00];
   let error = index_expr_text(&table, &raw).expect_err("undecodable plan");
   assert!(matches!(error, Error::InvalidExpression), "{error}");
 }

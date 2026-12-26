@@ -1,7 +1,8 @@
 //! In-transaction `CREATE INDEX` backfill and catalog descriptor staging.
 //!
 //! Plain B-tree indexes (including unique, `INCLUDE`, expression, partial, and
-//! partitioned tables) delegate directly to [`DdlExecutor::create_index_in_txn`],
+//! partitioned tables) backfill inside the caller [`SqlTxn`] via
+//! [`TableStore::prepare_backfill`] and [`TableStore::backfill_index_page`],
 //! while GIN indexes write sharded postings and metadata mutations inside the
 //! same caller [`SqlTxn`] so `COMMIT` and `ROLLBACK` remain atomic.
 
@@ -12,10 +13,11 @@ use anydb_catalog::{
   CatalogMutation, CatalogOp, SchemaDiffKind, SchemaFence, SchemaPublishReq, SchemaVerState,
   TableMeta, obj_key, schema_publish_li, schema_ver_key,
 };
-use anydb_ddl::{DdlCall, Error as DdlError, TxnIndexReq};
 use anydb_fts::store::KvGinStore;
+use anydb_index::Error as IndexError;
 use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_store::{Error as StoreError, LocalKeyState, SqlTxn, TableStore};
+use hio_sync::AbortToken;
 
 use super::{alter_object::remap_index_for_child, index_build::build_gin_spec, prelude::*};
 use crate::{
@@ -62,14 +64,134 @@ fn gin_projection(
   GinProjection { col_li, col_pos_li }
 }
 
-/// Translates one DDL in-transaction failure into its PostgreSQL diagnostic.
-fn ddl_index_diag(err: DdlError, index_name: &str) -> Box<PgDiag> {
+/// Translates one B-tree in-transaction backfill error into its PostgreSQL diagnostic.
+fn txn_index_store_diag(err: StoreError, index_name: &str) -> Box<PgDiag> {
   match err {
-    DdlError::UniqueViolation(_) => pg_error(
+    StoreError::Index(IndexError::UniqueViolation(_)) => pg_error(
       SQLSTATE_UNIQUE_VIOLATION,
       format!("could not create unique index \"{index_name}\""),
     ),
-    other => pg_error(other.sqlstate(), other.to_string()),
+    other => store_diag(other),
+  }
+}
+
+fn btree_backfill_projection(
+  meta: &TableMeta,
+  index: &IndexMeta,
+  store: &TableStore,
+) -> PgResult<Vec<ColId>> {
+  if index.expr_raw.is_some() || index.pred_raw.is_some() {
+    return Ok(store.full_projection());
+  }
+  let mut out = Vec::with_capacity(index.key_col_li.len() + index.include_col_li.len());
+  for col_id in index.key_col_li.iter().chain(index.include_col_li.iter()) {
+    let Some(col) = meta.column(*col_id) else {
+      return Err(pg_error(
+        SQLSTATE_UNDEFINED_COLUMN,
+        "index column is not part of the table",
+      ));
+    };
+    if col.dropped {
+      return Err(pg_error(
+        SQLSTATE_INVALID_OBJECT_DEFINITION,
+        "cannot index a dropped column",
+      ));
+    }
+    if !out.contains(col_id) {
+      out.push(*col_id);
+    }
+  }
+  out.sort_unstable_by_key(|col_id| col_id.get());
+  Ok(out)
+}
+
+async fn backfill_btree_index_in_txn<B: KvStore + Clone + 'static>(
+  txn: &mut SqlTxn<B>,
+  meta: &TableMeta,
+  mut index: IndexMeta,
+  index_name: &str,
+  budget: TimeoutBudget,
+  abort: &AbortToken,
+) -> PgResult<TableMeta> {
+  if abort.is_aborted() {
+    return Err(pg_error(
+      SQLSTATE_QUERY_CANCELED,
+      "canceling statement due to user request",
+    ));
+  }
+  if let Some(kind) = budget.expired_kind(Instant::now()) {
+    return Err(store_diag(StoreError::Timeout(kind)));
+  }
+  if txn.is_flushed() {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "in-transaction index backfill cannot run after a pipelined flush",
+    ));
+  }
+  if !matches!(index.kind, IndexKind::BTree) {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "in-transaction index backfill supports B-tree indexes only",
+    ));
+  }
+
+  let pinned_rc_snapshot = txn.isolation().is_read_committed() && !txn.has_stmt_snapshot();
+  if pinned_rc_snapshot {
+    txn.begin_stmt_snapshot().await.map_err(store_diag)?;
+  }
+  let sp_name = format!("__anydb_ddl_idx_sp_{}", txn.depth());
+  if let Err(err) = txn.savepoint(&sp_name).map_err(store_diag) {
+    if pinned_rc_snapshot {
+      txn.end_stmt_snapshot();
+    }
+    return Err(err);
+  }
+
+  let outcome: PgResult<TableMeta> = async {
+    index.state = IndexState::Public;
+    let store = TableStore::new(meta.clone(), handle_col(meta)).map_err(store_diag)?;
+    let spec = store.prepare_backfill(&index).map_err(store_diag)?;
+    let projection = btree_backfill_projection(meta, &index, &store)?;
+    let mut cursor = TablePageCursor::new();
+    loop {
+      if abort.is_aborted() {
+        return Err(pg_error(
+          SQLSTATE_QUERY_CANCELED,
+          "canceling statement due to user request",
+        ));
+      }
+      if let Some(kind) = budget.expired_kind(Instant::now()) {
+        return Err(store_diag(StoreError::Timeout(kind)));
+      }
+      let Some(row_li) = cursor.next_page(txn, &store, &projection).await? else {
+        break;
+      };
+      store
+        .backfill_index_page(txn, &spec, &projection, row_li)
+        .await
+        .map_err(|err| txn_index_store_diag(err, index_name))?;
+      hio::maybe_yield().await;
+    }
+    publish_index_meta_in_txn(txn, meta, index).await
+  }
+  .await;
+
+  if pinned_rc_snapshot {
+    txn.end_stmt_snapshot();
+  }
+  match outcome {
+    Ok(updated_meta) => {
+      txn.release_savepoint(&sp_name).map_err(store_diag)?;
+      Ok(updated_meta)
+    }
+    Err(err) => {
+      if let Err(rb_err) = txn.rollback_to_savepoint(&sp_name).await {
+        log::warn!("in-txn index backfill savepoint rollback failed: {rb_err}");
+      } else if let Err(rel_err) = txn.release_savepoint(&sp_name) {
+        log::warn!("in-txn index backfill savepoint release failed: {rel_err}");
+      }
+      Err(err)
+    }
   }
 }
 
@@ -305,13 +427,6 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static>(
         .push(publish_index_meta_in_txn(&mut guard, table_meta, new_index.clone()).await?);
     }
   } else {
-    let executor = engine
-      .ddl_executor()
-      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-    let call = DdlCall {
-      budget,
-      abort: &abort,
-    };
     let mut guard = txn_rc.lock().await;
     for target_meta in target_meta_li {
       let target_idx = if target_meta.table_id == table_meta.table_id {
@@ -319,39 +434,31 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static>(
       } else {
         remap_index_for_child(table_meta, target_meta, new_index, None)?
       };
-      let report = executor
-        .create_index_in_txn(
+      updated_metas.push(
+        backfill_btree_index_in_txn(
           &mut guard,
-          TxnIndexReq {
-            meta: target_meta,
-            index: target_idx,
-            handle_col: handle_col(target_meta),
-            batch: 1_024,
-          },
-          call,
+          target_meta,
+          target_idx,
+          index_name,
+          budget,
+          &abort,
         )
-        .await
-        .map_err(|err| ddl_index_diag(err, index_name))?;
-      updated_metas.push(report.meta);
+        .await?,
+      );
     }
     if is_partitioned {
       let parent_meta = if table_meta.column_li.is_empty() {
         publish_index_meta_in_txn(&mut guard, table_meta, new_index.clone()).await?
       } else {
-        executor
-          .create_index_in_txn(
-            &mut guard,
-            TxnIndexReq {
-              meta: table_meta,
-              index: new_index.clone(),
-              handle_col: handle_col(table_meta),
-              batch: 1_024,
-            },
-            call,
-          )
-          .await
-          .map_err(|err| ddl_index_diag(err, index_name))?
-          .meta
+        backfill_btree_index_in_txn(
+          &mut guard,
+          table_meta,
+          new_index.clone(),
+          index_name,
+          budget,
+          &abort,
+        )
+        .await?
       };
       updated_metas.push(parent_meta);
     }

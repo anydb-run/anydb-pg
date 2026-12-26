@@ -10,7 +10,7 @@ use anydb_base::{OrgId, PgDiag, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_type::{SchemaId, TableId};
@@ -74,11 +74,15 @@ fn multi_tenant_plan_cache_survives_peer_ddl_discard_and_invalidation() -> TestR
 
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_a, db_a, role_a).identity,
+      try_auth_lookup(org_a, db_a, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut sess_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_b, db_b, role_b).identity,
+      try_auth_lookup(org_b, db_b, role_b)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     exec(&mut sess_a, "CREATE TABLE ta (id int PRIMARY KEY, v int);").await?;
@@ -219,7 +223,12 @@ fn savepoint_rollback_and_failed_txn_reset_leave_no_leaked_state() -> TestResult
     let (org, db, role) = engine
       .seed("sp_org", "sp_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
 
     exec(&mut sess, "CREATE TABLE sp_t (id int PRIMARY KEY, v int);").await?;
     exec(&mut sess, "INSERT INTO sp_t VALUES (1, 10);").await?;

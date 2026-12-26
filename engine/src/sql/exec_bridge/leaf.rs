@@ -4,7 +4,6 @@ use std::rc::Rc;
 
 use anydb_base::DatabaseId;
 use anydb_exec::{Error as ExecError, PkScanPart, Result as ExecResult};
-use anydb_partition::PartitionDirectory;
 use anydb_plan::{StatsCatalogSpi, opt::index::is_index_usable};
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::TableId as SpiTableId;
@@ -19,27 +18,21 @@ use super::{
 };
 use crate::static_rel::{StaticRowChunkSource, StaticScanMap, cron_view_entries, to_pg_table_meta};
 
-mod exists_agg;
 mod op;
+mod part;
 mod scan;
 
-use exists_agg::{ExistsAggCfg, make_exists_partial_agg_fn};
-pub(super) use exists_agg::{
-  ExistsPartialCtx, PkScanPartReq, build_pk_scan_part_opt, collect_part_child_map,
-  plan_exists_partial_agg,
-};
 use op::LeafFn;
+use part::{PkScanPartReq, build_pk_scan_part_opt, collect_part_child_map};
 use scan::{
   BaseTableScanReq, PointGetSpec, TableFuncReq, ViewScanReq, build_base_table_scan_exec,
   build_point_get_exec, build_table_func_exec, build_view_scan_exec,
 };
 
-/// Plan artifacts the leaf builder needs: the bound plan and the splitter output.
+/// Plan artifacts the leaf builder needs for statement compilation.
 pub(super) struct LeafPlan<'a> {
   /// Bound plan the leaf builder resolves nodes against.
   pub(super) plan_rc: &'a Rc<PlanIr>,
-  /// Splitter output of every join leaf, keyed by its plan node.
-  pub(super) pushdown_map: HashMap<PlanId, PushdownPlan>,
   /// Pre-evaluated async `LANGUAGE sql` SRF outputs keyed by `TableFunc` node ID.
   pub(super) sql_srf: sql_srf::SqlSrfMap,
   /// Preloaded `SYS_STATS` snapshot shared with secondary-index selection.
@@ -60,7 +53,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
 ) -> Rc<RefCell<impl LeafBuilder<B> + 'static>> {
   let LeafPlan {
     plan_rc,
-    pushdown_map,
     sql_srf,
     stats,
     static_scans,
@@ -130,7 +122,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
   } else {
     Vec::new()
   };
-  let pushdown_map = Rc::new(pushdown_map);
   let table_map: Rc<HashMap<TableId, TableMeta>> = Rc::new({
     let dir_borrow = dir.borrow();
     let mut map: HashMap<TableId, TableMeta> = dir_borrow
@@ -150,8 +141,8 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
     map
   });
   // Non-materialized views are bound and compiled once per ViewScan node up
-  // front, so their subplans take the same constant folding and TiKV DAG
-  // pushdown path as top-level queries. The leaf closure only moves the
+  // front, so their subplans take the same constant folding and local
+  // execution path as top-level queries. The leaf closure only moves the
   // compiled operator into the outer plan tree.
   let view_exec_map: ViewExecMap<B> = Rc::new(RefCell::new(HashMap::default()));
   if let Some(catalog) = catalog_opt.as_ref() {
@@ -248,17 +239,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
       part_child_map: &pk_part_child_map,
     })
   };
-  let exists_agg_f = make_exists_partial_agg_fn::<B>(ExistsAggCfg {
-    txn: Rc::clone(&txn),
-    effect: Rc::clone(&effect),
-    stmt_now_micro,
-    param_owned: param_owned.clone(),
-    plan_cell: Rc::clone(&plan_cell),
-    table_map: Rc::clone(&table_map),
-    transition_table_map: transition_table_map.clone(),
-    part_child_map: part_child_map.clone(),
-    pushdown_map: Rc::clone(&pushdown_map),
-  });
   let leaf_fn =
     move |plan: &PlanRef<'_>, id: PlanId, outer: LeafOuter<'_>, plan_for_leaf: &Rc<PlanIr>| {
       let Some(node) = plan.node(id) else {
@@ -427,8 +407,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
               stats.as_deref().map(|s| s as &dyn StatsCatalogSpi),
             )
           {
-            // `pushdown.range_li` holds primary-key bound derived from the scan
-            // key slot, not bound of this locally chosen secondary index.
             let exec = build_secondary_index_exec(SecondaryIndexExecCfg {
               store,
               txn: Rc::clone(&txn),
@@ -440,7 +418,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
               sys_col_li: &scan.sys_col_li,
               has_lock: false,
               allow_covering: true,
-              pushdown_range: None,
               hint: Some(idx_pick),
               residual,
             })?;
@@ -543,13 +520,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
               slot: &eval_slot,
               now_micro: Some(stmt_now_micro),
             });
-            let pushdown_range = pushdown_index_range(
-              &meta,
-              &index,
-              pushdown_map
-                .get(&id)
-                .map_or(&[][..], |pushdown| pushdown.range_li.as_slice()),
-            );
             let used_slot_li = compute_scan_used_slot_li(plan, id, projection.len());
             let hint_ctx = ScanHintCtx {
               plan,
@@ -575,7 +545,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
               sys_col_li: &scan.sys_col_li,
               has_lock: false,
               allow_covering: scan.index_only,
-              pushdown_range,
               hint,
               residual,
             })?;
@@ -646,7 +615,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
   Rc::new(RefCell::new(LeafFn {
     f: leaf_fn,
     pk_f: pk_fn,
-    exists_agg_f,
     plan: plan_cell,
   }))
 }

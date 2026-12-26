@@ -251,7 +251,7 @@ pub fn cdc_event(
 
 pub fn owned_slot(name: &str) -> SlotState {
   let cfg = config();
-  let mut slot = SlotState::new(name, "pgoutput", 0);
+  let mut slot = SlotState::try_new(name, "pgoutput", 0).expect("valid slot state");
   slot
     .acquire(cfg.owner_id, 1, cfg.lease_ttl_ms)
     .expect("acquire");

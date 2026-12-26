@@ -15,7 +15,10 @@ fn routines_round_trip_into_non_public_schema() -> TestResult {
         .seed("rout_t", "rout_db", "rout_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -64,7 +67,7 @@ fn alter_table_set_schema_moves_policies_and_triggers() -> TestResult {
         .seed("move_t", "move_db", "move_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
       let org_id = OrgId::new(auth.tenant_id.get());
       let db_id = DatabaseId::new(auth.db_id.get());
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
@@ -140,7 +143,10 @@ fn drop_schema_rejects_public_and_cascades_routines_and_partitions() -> TestResu
       let (org, db, role) = node_a
         .seed("drop_t", "drop_db", "drop_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess = EmbedSqlSession::new(Rc::clone(&node_a), auth);
       let err = try_exec(&mut sess, "DROP SCHEMA public")
         .await
@@ -201,8 +207,12 @@ fn drop_database_evicts_extension_and_routine_state() -> TestResult {
         .await?;
       let tid = OrgId::new(org.tenant_id);
       let db2_id = db2.db_id;
-      let auth1 = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
-      let auth2 = auth_lookup(org, db2, role).identity;
+      let auth1 = try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
+      let auth2 = try_auth_lookup(org, db2, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut sess1 = EmbedSqlSession::new(Rc::clone(&node), auth1.clone());
       let mut sess2 = EmbedSqlSession::new(Rc::clone(&node), auth2.clone());
 

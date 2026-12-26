@@ -5,7 +5,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -68,7 +68,9 @@ fn limit_point_select_and_batch_point_get_zero_tso() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let identity = auth_lookup(org, database, role).identity;
+    let identity = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity);
 
     for stmt in [

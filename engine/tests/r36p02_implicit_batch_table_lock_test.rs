@@ -8,7 +8,7 @@ use anydb_catalog::{
   table_boundary, table_prefix_with,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{BindReq, SqlSessionSpi};
 use anydb_spi_kv::{KvStore, KvTxn};
 use hio::MockRuntime;
@@ -132,7 +132,9 @@ fn r36p02_extended_pipeline_releases_and_guards_table_locks() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, database, role).identity;
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut other = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let catalog = Catalog::new(probe)?;
@@ -215,7 +217,9 @@ fn r36p02_simple_batch_releases_table_locks() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, database, role).identity;
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut other = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let catalog = Catalog::new(probe)?;

@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all, exec_err};
 
@@ -25,7 +25,9 @@ async fn session() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
     .map_err(|e| e.to_string())?;
   Ok(EmbedSqlSession::new(
     Rc::clone(&engine),
-    auth_lookup(org, db, role).identity,
+    try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
   ))
 }
 

@@ -122,13 +122,13 @@ impl CopyInDecoder {
 
   /// Drops the consumed prefix once it reaches half of the binary buffer.
   fn compact_binary(&mut self) {
-    let head = self.bin_head;
+    let head = self.bin_reader.consumed();
     if head == 0 {
       return;
     }
     if head >= self.bin_buf.len() {
       self.bin_buf.clear();
-      self.bin_head = 0;
+      self.bin_reader.reset_cursor();
       return;
     }
     if head.saturating_mul(2) < self.bin_buf.len() {
@@ -138,64 +138,93 @@ impl CopyInDecoder {
     self.bin_buf.copy_within(head.., 0);
     self.bin_buf.truncate(remain);
     self.copy_byte = self.copy_byte.saturating_add(remain);
-    self.bin_head = 0;
+    self.bin_reader.reset_cursor();
   }
 
   /// Decodes binary records until the batch budget is reached.
   pub(super) fn decode_binary_batch(&mut self) -> PgResult<()> {
-    if self.binary_trailer_done {
+    if self.bin_reader.is_complete() {
       return Ok(());
     }
-    if !self.binary_header_done {
-      match self.parse_binary_header() {
-        Ok(true) => {}
-        Ok(false) => return Ok(()),
-        Err(diag) => {
-          self.fail_deferred(diag);
+    if !self.bin_reader.header_done() {
+      match self.bin_reader.poll_header(&self.bin_buf) {
+        Ok(Some(header)) => {
+          if PG_COPY_HEADER_LEN
+            .checked_add(header.ext_len as usize)
+            .is_none_or(|len| len > self.raw_cap)
+          {
+            self.fail_deferred(cap_diag());
+            return Ok(());
+          }
+          self.compact_binary();
+        }
+        Ok(None) => {
+          if let Some(ext_raw) = self
+            .bin_buf
+            .get(15..PG_COPY_HEADER_LEN)
+            .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+          {
+            let ext_len = u32::from_be_bytes(ext_raw) as usize;
+            if PG_COPY_HEADER_LEN
+              .checked_add(ext_len)
+              .is_none_or(|len| len > self.raw_cap)
+            {
+              self.fail_deferred(cap_diag());
+            }
+          }
+          return Ok(());
+        }
+        Err(err) => {
+          self.fail_deferred(pg_error(SQLSTATE_BAD_COPY, err.to_string()));
           return Ok(());
         }
       }
     }
     let col_cnt = self.parser.col_ty().len();
-    let mut pos = self.bin_head;
     let mut added: Vec<(DataRow, usize)> = Vec::new();
     let mut added_byte = 0_usize;
     let mut decode_diag = None;
+    let mut raw_li: Vec<Option<&[u8]>> = Vec::with_capacity(col_cnt);
+    let mut decode = DecodeBuf::new();
     loop {
       if self.row_byte.saturating_add(added_byte) >= self.batch_byte
         || self.row_li.len().saturating_add(added.len()) >= self.row_cap
       {
         break;
       }
-      let row_start = pos;
-      let Some(header) = self.bin_buf.get(pos..pos.saturating_add(2)) else {
-        break;
-      };
-      let Ok(raw_cnt) = <[u8; 2]>::try_from(header) else {
-        break;
-      };
-      let field_cnt = i16::from_be_bytes(raw_cnt);
-      if field_cnt == -1 {
-        pos = pos.saturating_add(2);
-        self.binary_trailer_done = true;
-        break;
-      }
-      if field_cnt < 0 || field_cnt as usize != col_cnt {
-        decode_diag = Some(pg_error(
-          SQLSTATE_BAD_COPY,
-          "binary COPY row has the wrong field count",
-        ));
-        break;
-      }
-      match self.decode_binary_row(pos, col_cnt) {
-        Ok(Some((row, cursor))) => {
+      let saved_reader = self.bin_reader.clone();
+      match self
+        .bin_reader
+        .next_row_into(&self.bin_buf, col_cnt, &mut raw_li)
+      {
+        Ok(true) => {
+          let mut row = Vec::with_capacity(col_cnt);
+          for (raw, ty) in raw_li.iter().zip(self.parser.col_ty()) {
+            let Some(raw) = raw else {
+              row.push(OwnedDatum::Null);
+              continue;
+            };
+            match decode.decode_binary(*ty, raw) {
+              Ok(val) => row.push(val.into_owned()),
+              Err(err) => {
+                decode_diag = Some(pg_error(SQLSTATE_BAD_COPY, err.to_string()));
+                break;
+              }
+            }
+          }
+          if decode_diag.is_some() {
+            break;
+          }
           let row_byte = decoded_row_byte(&row);
           let first = self.row_li.is_empty() && added.is_empty();
           let next_byte = self
             .row_byte
             .saturating_add(added_byte)
             .saturating_add(row_byte);
-          let remaining = self.bin_buf.len().saturating_sub(cursor);
+          let remaining = self
+            .bin_buf
+            .len()
+            .saturating_sub(self.bin_reader.consumed());
           let too_big = next_byte > self.batch_byte;
           let over_stage = next_byte.saturating_add(remaining) > self.raw_cap;
           if row_byte > self.raw_cap {
@@ -203,27 +232,23 @@ impl CopyInDecoder {
             return Err(cap_diag());
           }
           if !first && (too_big || over_stage) {
-            pos = row_start;
+            self.bin_reader = saved_reader;
             self.flush_requested = true;
             break;
           }
           added_byte = added_byte.saturating_add(row_byte);
           added.push((row, row_byte));
-          pos = cursor;
           if first && (too_big || over_stage) {
             self.flush_requested = true;
             break;
           }
         }
-        Ok(None) => break,
-        Err(diag) => {
-          decode_diag = Some(diag);
+        Ok(false) => break,
+        Err(err) => {
+          decode_diag = Some(pg_error(SQLSTATE_BAD_COPY, err.to_string()));
           break;
         }
       }
-    }
-    if pos > self.bin_head {
-      self.bin_head = pos;
     }
     self.compact_binary();
     if let Some(diag) = decode_diag {
@@ -235,104 +260,5 @@ impl CopyInDecoder {
       self.row_li.push(row);
     }
     Ok(())
-  }
-
-  /// Parses the optional extension bytes of the binary stream header.
-  fn parse_binary_header(&mut self) -> PgResult<bool> {
-    const SIGNATURE: &[u8] = b"PGCOPY\n\xff\r\n\0";
-    const HEADER_LEN: usize = 19;
-    if self.bin_buf.len().saturating_sub(self.bin_head) < HEADER_LEN {
-      return Ok(false);
-    }
-    let start = self.bin_head;
-    let Some(header) = self.bin_buf.get(start..start.saturating_add(HEADER_LEN)) else {
-      return Ok(false);
-    };
-    if header.get(..SIGNATURE.len()) != Some(SIGNATURE) {
-      return Err(pg_error(SQLSTATE_BAD_COPY, "invalid binary COPY header"));
-    }
-    let Some(flag_raw) = header
-      .get(11..15)
-      .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
-    else {
-      return Ok(false);
-    };
-    let Some(ext_raw) = header
-      .get(15..19)
-      .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
-    else {
-      return Ok(false);
-    };
-    let flag_word = u32::from_be_bytes(flag_raw);
-    let ext_len = u32::from_be_bytes(ext_raw);
-    // PostgreSQL clears the obsolete WITH OIDS bit and then rejects every
-    // remaining critical flag in the high half. Bit 31 is critical too, so
-    // the mask must not drop it.
-    if flag_word & 0xFFFE_0000 != 0 {
-      return Err(pg_error(
-        SQLSTATE_BAD_COPY,
-        "unrecognized critical flags in binary COPY header",
-      ));
-    }
-    let header_byte = HEADER_LEN
-      .checked_add(ext_len as usize)
-      .filter(|&len| len <= self.raw_cap)
-      .ok_or_else(cap_diag)?;
-    let Some(available) = self.bin_buf.len().checked_sub(start) else {
-      return Ok(false);
-    };
-    if available < header_byte {
-      return Ok(false);
-    }
-    let header_end = start
-      .checked_add(HEADER_LEN)
-      .and_then(|end| end.checked_add(ext_len as usize))
-      .ok_or_else(cap_diag)?;
-    self.bin_head = header_end;
-    self.compact_binary();
-    self.binary_header_done = true;
-    Ok(true)
-  }
-
-  /// Decodes one complete binary record starting at `start`.
-  fn decode_binary_row(&self, start: usize, col_cnt: usize) -> PgResult<Option<(DataRow, usize)>> {
-    let mut cursor = start.saturating_add(2);
-    let mut raw_li: Vec<Option<&[u8]>> = Vec::with_capacity(col_cnt);
-    for _ in 0..col_cnt {
-      let Some(len_raw) = self.bin_buf.get(cursor..cursor.saturating_add(4)) else {
-        return Ok(None);
-      };
-      let Ok(len_raw) = <[u8; 4]>::try_from(len_raw) else {
-        return Ok(None);
-      };
-      let len = i32::from_be_bytes(len_raw);
-      cursor = cursor.saturating_add(4);
-      if len == -1 {
-        raw_li.push(None);
-        continue;
-      }
-      let len = usize::try_from(len)
-        .map_err(|_| pg_error(SQLSTATE_BAD_COPY, "negative binary COPY field length"))?;
-      let Some(raw) = self.bin_buf.get(cursor..cursor.saturating_add(len)) else {
-        return Ok(None);
-      };
-      raw_li.push(Some(raw));
-      cursor = cursor.saturating_add(len);
-    }
-    let mut decode = DecodeBuf::new();
-    let mut row = Vec::with_capacity(col_cnt);
-    for (raw, ty) in raw_li.into_iter().zip(self.parser.col_ty()) {
-      let Some(raw) = raw else {
-        row.push(OwnedDatum::Null);
-        continue;
-      };
-      row.push(
-        decode
-          .decode_binary(*ty, raw)
-          .map_err(|err| pg_error(SQLSTATE_BAD_COPY, err.to_string()))?
-          .into_owned(),
-      );
-    }
-    Ok(Some((row, cursor)))
   }
 }

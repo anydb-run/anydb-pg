@@ -3,7 +3,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{OrgId, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::try_auth_lookup};
 use hio::MockRuntime;
 use simple::{exec, try_exec};
 use stack::on_test_stack;
@@ -34,7 +34,10 @@ fn temporary_table_is_private_and_reclaimed_on_disconnect() -> TestResult {
             TimeoutCeiling::default(),
           )
           .await?;
-        let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+        let auth = try_auth_lookup(org.clone(), db.clone(), role)
+          .expect("auth lookup requires non-zero tenant and role ids")
+          .identity
+          .clone();
         let mut owner = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
         let mut peer = EmbedSqlSession::new(Rc::clone(&engine), auth);
 

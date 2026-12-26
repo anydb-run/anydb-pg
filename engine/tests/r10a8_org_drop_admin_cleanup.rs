@@ -8,7 +8,7 @@ use std::{error, rc::Rc};
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   database_ext::{DatabaseExtRow, DatabaseExtRowKey},
 };
 use anydb_pg_proto::SqlSessionSpi;
@@ -70,7 +70,9 @@ fn drop_org_clears_frozen_admin_rows() -> TestResult {
 
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(admin_org, admin_db, admin_role).identity,
+      try_auth_lookup(admin_org, admin_db, admin_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     session
       .execute_simple(
@@ -111,7 +113,9 @@ fn drop_database_clears_database_ext_and_drop_org_completes_over_64_children() -
 
     let mut admin_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(admin_org.clone(), admin_db, admin_role).identity,
+      try_auth_lookup(admin_org.clone(), admin_db, admin_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     admin_sess
       .execute_simple(

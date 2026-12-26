@@ -17,7 +17,7 @@ use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   engine::{SubscriptionSyncState, subscription_state_key},
 };
 use anydb_pg_proto::{
@@ -296,7 +296,9 @@ async fn direct_stream_and_abort_retains_handle_until_retry_succeeds() -> TestRe
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org.clone(), database.clone(), role).identity;
+  let auth = try_auth_lookup(org.clone(), database.clone(), role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
   run_sql(
     &mut session,
@@ -415,7 +417,9 @@ async fn reconnect_waits_for_confirmed_cleanup_and_replays_once() -> TestResult 
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org.clone(), database.clone(), role).identity;
+  let auth = try_auth_lookup(org.clone(), database.clone(), role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
   run_sql(
     &mut session,

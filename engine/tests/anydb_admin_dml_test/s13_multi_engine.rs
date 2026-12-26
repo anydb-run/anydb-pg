@@ -211,15 +211,21 @@ fn s13_pg_adapter_and_same_name_s3_buckets_isolated_across_tenants() -> TestResu
 
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_a.clone(), db_a, role_a).identity,
+      try_auth_lookup(org_a.clone(), db_a, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut sess_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_b.clone(), db_b, role_b).identity,
+      try_auth_lookup(org_b.clone(), db_b, role_b)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut sess_root = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(root, root_db, root_role).identity,
+      try_auth_lookup(root, root_db, root_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     let a_s3_rows = exec_ok(
@@ -338,11 +344,15 @@ fn s13_anydb_tenant_recursive_subtree_visibility_and_isolation() -> TestResult {
 
     let mut parent_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(parent.clone(), parent_db, parent_adm).identity,
+      try_auth_lookup(parent.clone(), parent_db, parent_adm)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut grand_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(grandchild.clone(), grand_db, grand_adm).identity,
+      try_auth_lookup(grandchild.clone(), grand_db, grand_adm)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     // Parent tenant admin sees itself, child, and grandchild across depths 1..=3, never sibling.
@@ -407,7 +417,9 @@ fn s13_create_and_drop_role_preserve_cross_engine_principal_only_when_needed() -
     let tid = TenantId::new(org.tenant_id).ok_or("tid")?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db, admin_role.clone()).identity,
+      try_auth_lookup(org.clone(), db, admin_role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     exec_ok(

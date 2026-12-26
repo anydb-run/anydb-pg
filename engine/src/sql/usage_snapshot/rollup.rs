@@ -1,12 +1,5 @@
 //! Tenant discovery and org/user rollup helpers for usage billing views.
 
-use core::{
-  future::{Future, poll_fn},
-  mem::take,
-  pin::Pin,
-  task::{Context, Poll},
-};
-
 use anydb_base::{OrgId, UserId};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_rel_sys::{PrincipalRow, TenantChildRow, UsageRollupRow};
@@ -27,7 +20,7 @@ use super::{
   GRANULARITY_META_EXTRA, UsageSnapshotCtx, UserSummaryInput, build_org_summary,
   build_user_summary, usage_diag,
 };
-use crate::sql::exec_bridge::BridgeCtx;
+use crate::sql::{exec_bridge::BridgeCtx, util::join_wave};
 
 /// Bounded number of shard scans issued concurrently in one wave.
 const SCAN_WAVE_CONCURRENCY: usize = 32;
@@ -38,40 +31,6 @@ pub(super) struct RollupSlotAcc {
   space_extra: Option<UsageRollupRow>,
   month_base: Option<UsageRollupRow>,
   month_extra: Option<UsageRollupRow>,
-}
-
-async fn join_wave<F, T>(fut_li: Vec<F>) -> PgResult<Vec<T>>
-where
-  F: Future<Output = PgResult<T>>,
-{
-  type PendingWave<F> = Vec<(usize, Pin<Box<F>>)>;
-  let len = fut_li.len();
-  let mut pending_li: PendingWave<F> = fut_li
-    .into_iter()
-    .enumerate()
-    .map(|(idx, fut)| (idx, Box::pin(fut)))
-    .collect();
-  let mut out: Vec<Option<T>> = (0..len).map(|_| None).collect();
-  poll_fn(|cx: &mut Context<'_>| {
-    let mut idx = 0usize;
-    while idx < pending_li.len() {
-      let (slot_idx, fut) = &mut pending_li[idx];
-      match fut.as_mut().poll(cx) {
-        Poll::Ready(Ok(val)) => {
-          out[*slot_idx] = Some(val);
-          pending_li.swap_remove(idx);
-        }
-        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-        Poll::Pending => idx += 1,
-      }
-    }
-    if pending_li.is_empty() {
-      Poll::Ready(Ok(take(&mut out).into_iter().flatten().collect()))
-    } else {
-      Poll::Pending
-    }
-  })
-  .await
 }
 
 pub(super) async fn load_tenant_id_li<B: KvStore + Clone + 'static>(
@@ -361,7 +320,7 @@ pub(super) async fn load_user_name_map<B: KvStore + Clone + 'static>(
             user_li.push((row.tenant_id, row.principal_id, row.name));
           }
         }
-        Ok(user_li)
+        PgResult::Ok(user_li)
       });
     }
     for user_li in join_wave(fut_li).await? {

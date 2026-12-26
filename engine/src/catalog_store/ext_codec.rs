@@ -1,21 +1,17 @@
-//! Binary codecs for `SYS_META_EXT` records and GIN/HNSW index-kind tags.
+//! `icode` codecs for `SYS_META_EXT` records and GIN/HNSW index-kind tags.
 
 use anydb_base::{DatabaseId, OidMap, RoleId, SchemaId};
 use anydb_catalog::MetaObject;
-use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
+use fts_kernel::TsConfig;
 
 use super::{
   acl_codec::{
-    decode_obj_acl, decode_obj_owner, decode_table_acl_v2, encode_grant_li, encode_obj_acl_body,
-    encode_obj_owner_body,
+    ObjAclWire, ObjOwnerWire, TableAclWire, obj_acl_from_wire, obj_acl_to_wire,
+    obj_owner_from_wire, obj_owner_to_wire, table_acl_from_wire, table_acl_to_wire,
   },
-  codec::decode_sql_type,
+  codec::{corrupt, decode_sql_type},
   tier2_codec::{ts_config_from_tag, ts_config_tag},
-  wire::{
-    PAYLOAD_VER, Reader, corrupt, expect_ver, put_bool, put_len, put_opt_u64, put_str, put_u32,
-    put_u64,
-  },
 };
 use crate::{
   Result,
@@ -25,124 +21,74 @@ use crate::{
   plugin_host::{PersistedCFunc, PersistedExtension},
 };
 
-/// Fixed tag of a registrable text-search GIN kind payload.
-pub(crate) const GIN_KIND_MAGIC: [u8; 4] = *b"GIN1";
-/// Fixed tag of a non-registrable GIN kind payload (`jsonb`, partition child).
-pub(crate) const GIN_OPAQUE_MAGIC: [u8; 4] = *b"GIN0";
-/// Fixed tag of a registrable HNSW kind payload.
-pub(crate) const HNSW_KIND_MAGIC: [u8; 4] = *b"HNS1";
-/// Fixed tag of a non-registrable HNSW kind payload (partition child).
-pub(crate) const HNSW_CHILD_MAGIC: [u8; 4] = *b"HNS0";
-
-/// Discriminant tags inside `SYS_META_EXT` payloads.
-pub(crate) const EXT_TAG_EXTENSION: u8 = 1;
-pub(crate) const EXT_TAG_CFUNC: u8 = 2;
-pub(crate) const EXT_TAG_ROUTINE: u8 = 3;
-pub(crate) const EXT_TAG_DEFAULT_ACL: u8 = 5;
-pub(crate) const EXT_TAG_ROLE_DEFAULT_ROLE: u8 = 6;
-pub(crate) const EXT_TAG_DB_ACL_STRICT: u8 = 7;
-pub(crate) const EXT_TAG_TABLE_ACL_V2: u8 = 8;
-pub(crate) const EXT_TAG_OBJ_ACL: u8 = 9;
-pub(crate) const EXT_TAG_OBJ_OWNER: u8 = 10;
-
-/// Decoded GIN descriptor family: a registrable text index, a valid
-/// non-registrable marker (`jsonb`, partition child), or a corrupt payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GinKindDecoded {
-  /// Registrable text-search index carrying its tokenizer.
   Registered(TsConfig),
-  /// Valid marker of an index the runtime never registers.
   NonRegistrable,
 }
 
-/// Decoded HNSW descriptor family: a registrable vector index, a valid
-/// non-registrable marker (partition child), or a corrupt payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HnswKindDecoded {
-  /// Registrable vector index carrying its distance metric.
   Registered(VectorMetric),
-  /// Valid marker of an index the runtime never registers.
   NonRegistrable,
 }
 
-/// Encodes the fixed kind bytes of one GIN index descriptor.
+#[derive(Debug, icode::Encode, icode::Decode)]
+enum IndexKindWire {
+  Registered(u8),
+  NonRegistrable,
+}
+
+const HNSW_METRICS: [VectorMetric; 3] = [
+  VectorMetric::L2,
+  VectorMetric::Cosine,
+  VectorMetric::InnerProduct,
+];
+
 pub(crate) fn encode_gin_kind_raw(kind: GinKindDecoded) -> Vec<u8> {
-  match kind {
-    GinKindDecoded::Registered(tokenizer) => {
-      let mut raw = Vec::with_capacity(GIN_KIND_MAGIC.len() + 1);
-      raw.extend_from_slice(&GIN_KIND_MAGIC);
-      raw.push(ts_config_tag(tokenizer));
-      raw
-    }
-    GinKindDecoded::NonRegistrable => GIN_OPAQUE_MAGIC.to_vec(),
-  }
+  let wire = match kind {
+    GinKindDecoded::Registered(c) => IndexKindWire::Registered(ts_config_tag(c)),
+    GinKindDecoded::NonRegistrable => IndexKindWire::NonRegistrable,
+  };
+  icode::encode(&wire)
 }
 
-/// Decodes GIN kind bytes, distinguishing non-registrable markers from
-/// corrupt or truncated payloads.
 pub(crate) fn decode_gin_kind_raw(raw: &[u8]) -> Result<GinKindDecoded> {
-  if raw == GIN_OPAQUE_MAGIC {
-    return Ok(GinKindDecoded::NonRegistrable);
+  match icode::decode::<IndexKindWire>(raw)
+    .map_err(|_| corrupt("invalid GIN index kind payload"))?
+  {
+    IndexKindWire::Registered(tag) => ts_config_from_tag(tag).map(GinKindDecoded::Registered),
+    IndexKindWire::NonRegistrable => Ok(GinKindDecoded::NonRegistrable),
   }
-  let Some(tail) = raw.strip_prefix(&GIN_KIND_MAGIC) else {
-    return Err(corrupt("invalid GIN index kind payload"));
-  };
-  let [tag] = tail else {
-    return Err(corrupt("invalid GIN index kind payload"));
-  };
-  ts_config_from_tag(*tag)
-    .map(GinKindDecoded::Registered)
-    .map_err(|_| corrupt("invalid GIN tokenizer tag"))
 }
 
-/// Encodes the fixed kind bytes of one HNSW index descriptor.
 pub(crate) fn encode_hnsw_kind_raw(kind: HnswKindDecoded) -> Vec<u8> {
-  match kind {
-    HnswKindDecoded::Registered(metric) => {
-      let mut raw = Vec::with_capacity(HNSW_KIND_MAGIC.len() + 1);
-      raw.extend_from_slice(&HNSW_KIND_MAGIC);
-      raw.push(hnsw_metric_tag(metric));
-      raw
+  let wire = match kind {
+    HnswKindDecoded::Registered(m) => {
+      let tag = HNSW_METRICS
+        .iter()
+        .position(|x| *x == m)
+        .map_or(0, |i| i as u8);
+      IndexKindWire::Registered(tag)
     }
-    HnswKindDecoded::NonRegistrable => HNSW_CHILD_MAGIC.to_vec(),
-  }
+    HnswKindDecoded::NonRegistrable => IndexKindWire::NonRegistrable,
+  };
+  icode::encode(&wire)
 }
 
-/// Decodes HNSW kind bytes, distinguishing non-registrable markers from
-/// corrupt or truncated payloads.
 pub(crate) fn decode_hnsw_kind_raw(raw: &[u8]) -> Result<HnswKindDecoded> {
-  if raw == HNSW_CHILD_MAGIC {
-    return Ok(HnswKindDecoded::NonRegistrable);
-  }
-  let Some(tail) = raw.strip_prefix(&HNSW_KIND_MAGIC) else {
-    return Err(corrupt("invalid HNSW index kind payload"));
-  };
-  let [tag] = tail else {
-    return Err(corrupt("invalid HNSW index kind payload"));
-  };
-  hnsw_metric_from_tag(*tag)
-    .map(HnswKindDecoded::Registered)
-    .ok_or_else(|| corrupt("invalid HNSW metric tag"))
-}
-
-const fn hnsw_metric_tag(metric: VectorMetric) -> u8 {
-  match metric {
-    VectorMetric::L2 => 0,
-    VectorMetric::Cosine => 1,
-    VectorMetric::InnerProduct => 2,
+  match icode::decode::<IndexKindWire>(raw)
+    .map_err(|_| corrupt("invalid HNSW index kind payload"))?
+  {
+    IndexKindWire::Registered(tag) => HNSW_METRICS
+      .get(usize::from(tag))
+      .copied()
+      .map(HnswKindDecoded::Registered)
+      .ok_or_else(|| corrupt("invalid HNSW metric tag")),
+    IndexKindWire::NonRegistrable => Ok(HnswKindDecoded::NonRegistrable),
   }
 }
 
-const fn hnsw_metric_from_tag(tag: u8) -> Option<VectorMetric> {
-  match tag {
-    0 => Some(VectorMetric::L2),
-    1 => Some(VectorMetric::Cosine),
-    2 => Some(VectorMetric::InnerProduct),
-    _ => None,
-  }
-}
-
-/// Decoded `SYS_META_EXT` variant.
 pub(crate) enum DecodedExtPayload {
   Extension(PersistedExtension),
   CFunc(PersistedCFunc),
@@ -158,171 +104,152 @@ pub(crate) enum DecodedExtPayload {
   DbAclStrict,
 }
 
-pub(crate) fn encode_extension_payload(ext: &PersistedExtension) -> Vec<u8> {
-  let mut w = Vec::with_capacity(48);
-  w.push(PAYLOAD_VER);
-  w.push(EXT_TAG_EXTENSION);
-  put_str(&mut w, &ext.name);
-  put_str(&mut w, &ext.schema);
-  put_str(&mut w, &ext.version);
-  put_bool(&mut w, ext.relocatable);
-  put_str(&mut w, &ext.comment);
-  put_bool(&mut w, ext.from_native_abi);
-  w
+#[derive(Debug, Default, icode::Encode, icode::Decode)]
+struct ExtWire(String, String, String, bool, String, #[icode(default)] bool);
+
+#[derive(Debug, Default, icode::Encode, icode::Decode)]
+struct CFuncWire(
+  String,
+  String,
+  String,
+  Vec<u32>,
+  u32,
+  bool,
+  bool,
+  #[icode(default)] u8,
+);
+
+#[derive(Debug, Default, icode::Encode, icode::Decode)]
+struct DefaultAclWire(u64, u64, u8, u64, #[icode(default)] u16);
+
+#[derive(Debug, Default, icode::Encode, icode::Decode)]
+struct RoleDefaultWire(u64, u64, String, #[icode(default)] Option<u64>);
+
+#[derive(Debug, icode::Encode, icode::Decode)]
+enum ExtPayloadWire {
+  Extension(ExtWire),
+  CFunc(CFuncWire),
+  Routine(String, Option<u64>),
+  TableAcl(TableAclWire),
+  ObjAcl(ObjAclWire),
+  ObjOwner(ObjOwnerWire),
+  DefaultAcl(DefaultAclWire),
+  RoleDefaultRole(RoleDefaultWire),
+  DbAclStrict,
 }
 
-pub(crate) fn encode_c_func_payload(cf: &PersistedCFunc) -> Vec<u8> {
-  let mut w = Vec::with_capacity(48);
-  w.push(PAYLOAD_VER);
-  w.push(EXT_TAG_CFUNC);
-  put_str(&mut w, &cf.name);
-  put_str(&mut w, &cf.module_path);
-  put_str(&mut w, &cf.symbol);
-  put_len(&mut w, cf.arg_ty_li.len());
-  for ty in &cf.arg_ty_li {
-    put_u32(&mut w, OidMap::oid(*ty).get());
-  }
-  put_u32(&mut w, OidMap::oid(cf.ret_ty).get());
-  put_bool(&mut w, cf.returns_set);
-  put_bool(&mut w, cf.strict);
-  w.push(cf.volatility);
-  w
+pub(crate) fn encode_extension_payload(e: &PersistedExtension) -> Vec<u8> {
+  icode::encode(&ExtPayloadWire::Extension(ExtWire(
+    e.name.clone(),
+    e.schema.clone(),
+    e.version.clone(),
+    e.relocatable,
+    e.comment.clone(),
+    e.from_native_abi,
+  )))
+}
+
+pub(crate) fn encode_c_func_payload(c: &PersistedCFunc) -> Vec<u8> {
+  icode::encode(&ExtPayloadWire::CFunc(CFuncWire(
+    c.name.clone(),
+    c.module_path.clone(),
+    c.symbol.clone(),
+    c.arg_ty_li.iter().map(|t| OidMap::oid(*t).get()).collect(),
+    OidMap::oid(c.ret_ty).get(),
+    c.returns_set,
+    c.strict,
+    c.volatility,
+  )))
 }
 
 pub(crate) fn encode_routine_payload(src: &str, owner_role_id: Option<RoleId>) -> Vec<u8> {
-  let mut w = Vec::with_capacity(src.len() + 15);
-  w.push(PAYLOAD_VER);
-  w.push(EXT_TAG_ROUTINE);
-  put_str(&mut w, src);
-  put_opt_u64(&mut w, owner_role_id.map(RoleId::get));
-  w
+  icode::encode(&ExtPayloadWire::Routine(
+    src.to_owned(),
+    owner_role_id.map(RoleId::get),
+  ))
 }
 
 pub(crate) fn encode_table_acl_payload(acl: &TableAclPayload) -> Vec<u8> {
-  let mut w = Vec::with_capacity(14 + acl.grant_li.len() * 24);
-  w.push(PAYLOAD_VER);
-  w.push(EXT_TAG_TABLE_ACL_V2);
-  put_u64(&mut w, acl.table_id.get());
-  encode_grant_li(&mut w, &acl.grant_li);
-  w
+  icode::encode(&ExtPayloadWire::TableAcl(table_acl_to_wire(acl)))
 }
 
 pub(crate) fn encode_obj_acl_payload(acl: &ObjAclPayload) -> Vec<u8> {
-  let mut w = Vec::with_capacity(15 + acl.grant_li.len() * 24);
-  w.push(PAYLOAD_VER);
-  w.push(EXT_TAG_OBJ_ACL);
-  encode_obj_acl_body(&mut w, acl);
-  w
+  icode::encode(&ExtPayloadWire::ObjAcl(obj_acl_to_wire(acl)))
 }
 
 pub(crate) fn encode_obj_owner_payload(owner: &ObjOwnerPayload) -> Vec<u8> {
-  let mut w = Vec::with_capacity(19);
-  w.push(PAYLOAD_VER);
-  w.push(EXT_TAG_OBJ_OWNER);
-  encode_obj_owner_body(&mut w, owner);
-  w
+  icode::encode(&ExtPayloadWire::ObjOwner(obj_owner_to_wire(owner)))
 }
 
-pub(crate) fn encode_default_acl_payload(acl: &DefaultAclPayload) -> Vec<u8> {
-  let mut w = Vec::with_capacity(31);
-  w.push(PAYLOAD_VER);
-  w.push(EXT_TAG_DEFAULT_ACL);
-  put_u64(&mut w, acl.owner_id.get());
-  put_u64(&mut w, acl.schema_id.get());
-  w.push(acl.obj_kind);
-  put_u64(&mut w, acl.grantee_id.get());
-  put_u32(&mut w, u32::from(acl.bits));
-  w
+pub(crate) fn encode_default_acl_payload(a: &DefaultAclPayload) -> Vec<u8> {
+  icode::encode(&ExtPayloadWire::DefaultAcl(DefaultAclWire(
+    a.owner_id.get(),
+    a.schema_id.get(),
+    a.obj_kind,
+    a.grantee_id.get(),
+    a.bits,
+  )))
 }
 
-pub(crate) fn encode_role_default_payload(entry: &RoleDefaultPayload) -> Vec<u8> {
-  let mut w = Vec::with_capacity(31 + entry.target_name.len());
-  w.push(PAYLOAD_VER);
-  w.push(EXT_TAG_ROLE_DEFAULT_ROLE);
-  put_u64(&mut w, entry.role_id.get());
-  put_u64(&mut w, entry.target_role_id.get());
-  put_str(&mut w, &entry.target_name);
-  put_opt_u64(&mut w, entry.db_id.map(DatabaseId::get));
-  w
+pub(crate) fn encode_role_default_payload(e: &RoleDefaultPayload) -> Vec<u8> {
+  icode::encode(&ExtPayloadWire::RoleDefaultRole(RoleDefaultWire(
+    e.role_id.get(),
+    e.target_role_id.get(),
+    e.target_name.clone(),
+    e.db_id.map(DatabaseId::get),
+  )))
 }
 
 pub(crate) fn encode_db_acl_strict_payload() -> Vec<u8> {
-  vec![PAYLOAD_VER, EXT_TAG_DB_ACL_STRICT]
+  icode::encode(&ExtPayloadWire::DbAclStrict)
 }
 
 pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> {
-  let mut r = Reader::new(&obj.payload);
-  expect_ver(&mut r)?;
-  let out = match r.u8()? {
-    EXT_TAG_EXTENSION => DecodedExtPayload::Extension(PersistedExtension {
-      name: r.string()?,
-      schema: r.string()?,
-      version: r.string()?,
-      relocatable: r.bool()?,
-      comment: r.string()?,
-      from_native_abi: r.bool()?,
+  let wire: ExtPayloadWire =
+    icode::decode(&obj.payload).map_err(|_| corrupt("corrupt extension payload"))?;
+  Ok(match wire {
+    ExtPayloadWire::Extension(e) => DecodedExtPayload::Extension(PersistedExtension {
+      name: e.0,
+      schema: e.1,
+      version: e.2,
+      relocatable: e.3,
+      comment: e.4,
+      from_native_abi: e.5,
     }),
-    EXT_TAG_CFUNC => {
-      let name = r.string()?;
-      let module_path = r.string()?;
-      let symbol = r.string()?;
-      let arg_cnt = r.bounded_len(4)?;
-      let mut arg_ty_li = Vec::with_capacity(arg_cnt);
-      for _ in 0..arg_cnt {
-        arg_ty_li.push(decode_sql_type(r.u32()?)?);
-      }
-      let ret_ty = decode_sql_type(r.u32()?)?;
-      let returns_set = r.bool()?;
-      let strict = r.bool()?;
-      let volatility = r.u8()?;
-      DecodedExtPayload::CFunc(PersistedCFunc {
-        name,
-        module_path,
-        symbol,
-        arg_ty_li,
-        ret_ty,
-        returns_set,
-        strict,
-        volatility,
-      })
-    }
-    EXT_TAG_ROUTINE => {
-      let src = r.string()?;
-      let owner_role_id = r.opt_u64()?.map(RoleId::new);
-      DecodedExtPayload::Routine { src, owner_role_id }
-    }
-    EXT_TAG_TABLE_ACL_V2 => DecodedExtPayload::TableAcl(decode_table_acl_v2(&mut r)?),
-    EXT_TAG_OBJ_ACL => DecodedExtPayload::ObjAcl(decode_obj_acl(&mut r)?),
-    EXT_TAG_OBJ_OWNER => DecodedExtPayload::ObjOwner(decode_obj_owner(&mut r)?),
-    EXT_TAG_DEFAULT_ACL => {
-      let owner_id = RoleId::new(r.u64()?);
-      let schema_id = SchemaId::new(r.u64()?);
-      let obj_kind = r.u8()?;
-      let grantee_id = RoleId::new(r.u64()?);
-      let bits = u16::try_from(r.u32()?).map_err(|_| corrupt("invalid default acl bits"))?;
-      DecodedExtPayload::DefaultAcl(DefaultAclPayload {
-        owner_id,
-        schema_id,
-        obj_kind,
-        grantee_id,
-        bits,
-      })
-    }
-    EXT_TAG_ROLE_DEFAULT_ROLE => {
-      let role_id = RoleId::new(r.u64()?);
-      let target_role_id = RoleId::new(r.u64()?);
-      let target_name = r.string()?;
-      let db_id = r.opt_u64()?.map(DatabaseId::new);
-      DecodedExtPayload::RoleDefaultRole(RoleDefaultPayload {
-        role_id,
-        db_id,
-        target_role_id,
-        target_name,
-      })
-    }
-    EXT_TAG_DB_ACL_STRICT => DecodedExtPayload::DbAclStrict,
-    _ => return Err(corrupt("invalid extension payload tag")),
-  };
-  r.finish()?;
-  Ok(out)
+    ExtPayloadWire::CFunc(c) => DecodedExtPayload::CFunc(PersistedCFunc {
+      name: c.0,
+      module_path: c.1,
+      symbol: c.2,
+      arg_ty_li: c
+        .3
+        .into_iter()
+        .map(decode_sql_type)
+        .collect::<Result<_>>()?,
+      ret_ty: decode_sql_type(c.4)?,
+      returns_set: c.5,
+      strict: c.6,
+      volatility: c.7,
+    }),
+    ExtPayloadWire::Routine(src, owner) => DecodedExtPayload::Routine {
+      src,
+      owner_role_id: owner.map(RoleId::new),
+    },
+    ExtPayloadWire::TableAcl(t) => DecodedExtPayload::TableAcl(table_acl_from_wire(t)),
+    ExtPayloadWire::ObjAcl(o) => DecodedExtPayload::ObjAcl(obj_acl_from_wire(o)?),
+    ExtPayloadWire::ObjOwner(o) => DecodedExtPayload::ObjOwner(obj_owner_from_wire(o)?),
+    ExtPayloadWire::DefaultAcl(d) => DecodedExtPayload::DefaultAcl(DefaultAclPayload {
+      owner_id: RoleId::new(d.0),
+      schema_id: SchemaId::new(d.1),
+      obj_kind: d.2,
+      grantee_id: RoleId::new(d.3),
+      bits: d.4,
+    }),
+    ExtPayloadWire::RoleDefaultRole(r) => DecodedExtPayload::RoleDefaultRole(RoleDefaultPayload {
+      role_id: RoleId::new(r.0),
+      db_id: r.3.map(DatabaseId::new),
+      target_role_id: RoleId::new(r.1),
+      target_name: r.2,
+    }),
+    ExtPayloadWire::DbAclStrict => DecodedExtPayload::DbAclStrict,
+  })
 }

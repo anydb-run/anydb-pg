@@ -5,7 +5,7 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, FIRST_NORMAL_TXID, TxIdWatermark, txid_watermark_key};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -71,7 +71,10 @@ fn colliding_low32_tso_and_reserved_low32_get_distinct_normal_xmin() -> TestResu
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity.clone();
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(engine, auth);
 
     run_sql(
@@ -167,7 +170,10 @@ fn restart_advances_xmin_and_exhaustion_leaves_no_business_writes() -> TestResul
       .await?;
     let org_id = org.tenant_id;
     let db_id = db.db_id.get();
-    let auth = auth_lookup(org, db, role).identity.clone();
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine_a), auth.clone());
     run_sql(
       &mut sess_a,
@@ -233,7 +239,10 @@ fn matview_create_and_refresh_use_durable_write_xid() -> TestResult {
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity.clone();
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(engine, auth);
 
     run_sql(

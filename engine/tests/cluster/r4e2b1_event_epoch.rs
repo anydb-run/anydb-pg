@@ -9,7 +9,7 @@ use std::{
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, RuntimeInvalidation, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -50,7 +50,9 @@ fn replication_phys_index_resolves_tables() -> TestResult {
     let db_id = db.db_id;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db, role).identity,
+      try_auth_lookup(org.clone(), db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(&mut session, "CREATE TABLE phys_idx (id int4 PRIMARY KEY);").await?;
     let dir = engine.probe().dir;
@@ -88,7 +90,9 @@ fn node_lease_reports_control_ts_across_databases() -> TestResult {
       .await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db, role).identity,
+      try_auth_lookup(org.clone(), db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(
       &mut session,
@@ -130,7 +134,9 @@ fn node_lease_reports_control_ts_across_databases() -> TestResult {
       .await?;
     let mut session2 = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org2.clone(), db2, role2).identity,
+      try_auth_lookup(org2.clone(), db2, role2)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(
       &mut session2,

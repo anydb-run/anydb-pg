@@ -25,21 +25,18 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   pub fn try_plugin_scope(&self, org_id: OrgId, db_id: DatabaseId) -> Result<PluginScope> {
     let tenant_id = TenantId::new(org_id.get())
       .ok_or_else(|| Error::Config(Box::new(String::from("org id must not be zero"))))?;
-    Ok(PluginScope::with_gen(
+    Ok(self.plugin_scope_for_tenant(tenant_id, db_id))
+  }
+
+  /// Builds the [`PluginScope`] carrying the current generation of `(tenant_id, db_id)`.
+  #[inline]
+  pub fn plugin_scope_for_tenant(&self, tenant_id: TenantId, db_id: DatabaseId) -> PluginScope {
+    let org_id = OrgId::new(tenant_id.get());
+    PluginScope::with_gen(
       tenant_id,
       SpiDatabaseId::new(db_id.get()),
       self.db_plugin_gen(org_id, db_id),
-    ))
-  }
-
-  /// Builds the [`PluginScope`] carrying the current generation of `(org_id, db_id)`.
-  ///
-  /// Panics if `org_id.get() == 0`.
-  #[inline]
-  pub fn plugin_scope(&self, org_id: OrgId, db_id: DatabaseId) -> PluginScope {
-    self
-      .try_plugin_scope(org_id, db_id)
-      .expect("plugin_scope requires non-zero org_id")
+    )
   }
   /// Marks one database stale after a non-drop invalidation.
   ///
@@ -177,8 +174,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
 
   /// Evicts one database from every per-core cache and marks it cold.
   fn evict_db_scope_inner(&self, org_id: OrgId, db_id: DatabaseId, drop_ts: Tso, keep_exist: bool) {
-    // The L1 table cache and its name hints still hold descriptors of the
-    // evicted generation; a recreated database must start from empty state.
+    // The L1 table cache and its epoch fence still guard cached descriptors and
+    // in-flight loads of the evicted generation.
     self.catalog.kv.cache().remove_db(org_id.get(), db_id.get());
     let (table_id_li, view_rel_id_li) = {
       let dir = self.catalog.dir.borrow();

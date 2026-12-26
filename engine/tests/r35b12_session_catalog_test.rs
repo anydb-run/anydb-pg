@@ -3,7 +3,7 @@
 use std::{error::Error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_err::SQLSTATE_UNDEFINED_TABLE;
 use hio::MockRuntime;
 
@@ -20,7 +20,9 @@ fn pg_replication_slots_query_is_case_insensitive_and_rejects_typo() -> Result<(
     let (org, db, role) = engine
       .seed("slot_org", "slot_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(engine, auth);
 
     let count = pl_sql::cell_str(

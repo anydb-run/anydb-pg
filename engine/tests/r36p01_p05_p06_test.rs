@@ -11,7 +11,7 @@ use std::{
 use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{MetaKind, hnsw_intent_db_prefix, meta_object_key};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup, engine::EngineCtx};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup, engine::EngineCtx};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
@@ -85,7 +85,10 @@ fn r36p01_int4_persistable_and_alter_ctas_reject_unsupported() -> TestResult {
     let (org, database, role) = engine
       .seed("r36", "r36_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     run_sql(
       &mut session,
@@ -179,7 +182,7 @@ fn r36p05_drop_pk_hnsw_explicit_guard_and_partition_rekey() -> TestResult {
     let (org, database, role) = engine
       .seed("r36h", "r36h_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
 
     run_sql(&mut session, "CREATE EXTENSION vector").await?;
@@ -531,7 +534,10 @@ fn r36p06_refresh_matview_with_no_data_is_atomic_and_fenced() -> TestResult {
     let (org, database, role) = engine
       .seed("r36mv", "r36mv_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
 
     run_sql(&mut session, "CREATE TABLE r36_src (id INT PRIMARY KEY)").await?;

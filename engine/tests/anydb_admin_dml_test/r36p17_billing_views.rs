@@ -26,7 +26,9 @@ fn r36p17_billing_views_load_materialized_and_hourly_sources() -> TestResult {
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(plat_org.clone(), plat_db.clone(), plat_root).identity,
+      try_auth_lookup(plat_org.clone(), plat_db.clone(), plat_root)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let org_raw = plat_org.tenant_id;
     let db_raw = plat_db.db_id.get();

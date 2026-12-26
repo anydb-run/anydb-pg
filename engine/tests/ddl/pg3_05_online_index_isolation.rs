@@ -11,15 +11,15 @@ use std::{
 use anydb_base::{ColId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::table_prefix_with;
 use anydb_fts::store::KvGinStore;
-use anydb_fts_core::TsQuery;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_type::DeadlineMs;
+use fts_kernel::TsQuery;
 use hio::{MockRuntime, spawn_local, yield_now};
 use hio_sync::{AbortSource, Notify};
 use hlc_clock::HlcTs;
@@ -350,7 +350,7 @@ fn write_only_gin_and_hnsw_stay_hidden_until_public_and_drop_by_id() -> TestResu
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
-    let identity = auth_lookup(org, db, role).identity;
+    let identity = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), identity.clone());
 
     run_sql(
@@ -546,7 +546,7 @@ fn partitioned_online_index_failure_rolls_back_committed_children() -> TestResul
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
-    let identity = auth_lookup(org, db, role).identity;
+    let identity = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), identity.clone());
 
     run_sql(

@@ -12,10 +12,10 @@ use anydb_fts::{
   key::{GinConfig, GinKeySpace},
   store::{GinStore, KvGinStore},
 };
-use anydb_fts_core::TsQuery;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use fts_kernel::TsQuery;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -51,7 +51,7 @@ fn gin_search_expired_budget_returns_structured_timeout() -> TestResult {
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, role).identity);
+      EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity);
     exec_sql(&mut session, "CREATE TABLE p22_docs (id int, body text)").await?;
     exec_sql(
       &mut session,
@@ -131,7 +131,9 @@ fn gin_corrupt_row_returns_data_corrupted() -> TestResult {
     let db_id = database.db_id;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, database, role).identity,
+      try_auth_lookup(org, database, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_sql(&mut session, "CREATE TABLE p22_bad (id int, body text)").await?;
     exec_sql(
@@ -190,7 +192,7 @@ fn gin_query_abort_returns_query_canceled() -> TestResult {
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, role).identity);
+      EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity);
     exec_sql(&mut session, "CREATE TABLE p22_abort (id int, body text)").await?;
     exec_sql(
       &mut session,

@@ -32,8 +32,15 @@ fn suspended_org_terminates_only_its_sessions_even_when_resumed_in_same_batch() 
     let (org, db, role) = engine
       .seed("other", "shop", "app", TimeoutCeiling::default())
       .await?;
-    let peer = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
-    let mut auth = auth_lookup(susp_org, susp_db, susp_role).identity;
+    let peer = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
+    let mut auth = try_auth_lookup(susp_org, susp_db, susp_role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let first = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     auth.db_id = SpiDatabaseId::new(991);
     let second = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -48,16 +55,22 @@ fn suspended_org_terminates_only_its_sessions_even_when_resumed_in_same_batch() 
     // Simulate a post-resume admission before the earlier revocation reaches this worker.
     let admitted = Tso::new(engine.probe().tso.tso().await?);
     let idle = IdlePoolGroup::default();
-    let (_core, slots) = attach_listener_slots(&idle)?;
     let db_id = DatabaseId::new(991);
-    for (pid, ts) in [(41, Tso::ZERO), (42, admitted)] {
-      park_test_session(&slots, pid, id, db_id, ts, CancelSecret::Mac([7; 4]));
-    }
+    let mut fx = park_real_sessions(
+      &idle,
+      [(41, Tso::ZERO), (42, admitted)]
+        .into_iter()
+        .map(|(pid, ts)| build_test_session(pid, id, db_id, ts, CancelSecret::Mac([7; 4])))
+        .collect(),
+    )
+    .await?;
     engine.register_local_abort_hook(0, LocalAbortHook::new(CancelRegistry::new()?, idle.clone()));
     for (_, event) in drain_after_commit(&mut instance).await? {
       engine.apply_invalidation(event);
     }
-    assert!(slots.test_is_aborted(41) && !slots.test_is_aborted(42));
+    let swept = fx.pool.sweep();
+    assert_eq!(swept.resumed_ids().collect::<Vec<_>>(), vec![41]);
+    assert!(!fx.slots.contains_pid(41) && fx.slots.contains_pid(42));
     assert!(first.is_terminated() && second.is_terminated());
     assert!(!peer.is_terminated());
     Ok::<(), Box<dyn error::Error>>(())
@@ -82,7 +95,12 @@ fn single_tick_consumes_a_ready_batch() -> TestResult {
     let (org, db, role) = engine
       .seed("ready_t", "ready_db", "admin", TimeoutCeiling::default())
       .await?;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     exec(&mut session, "CREATE TABLE ready_items (id int8)").await?;
     instance.infra_tick().await?;
     let event_li = drain_in_order(&instance);
@@ -130,7 +148,9 @@ fn created_user_keeps_session_until_disabled() -> TestResult {
       .tenant_plane()
       .create_principal(&caller, "member", CapMask::EMPTY)
       .await?;
-    let base_identity = auth_lookup(org, db, role).identity;
+    let base_identity = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut identity = base_identity.clone();
     identity.principal_id = PrincipalId::new(member.principal_id).ok_or("zero")?;
     let session = EmbedSqlSession::new(Rc::clone(&engine), identity);
@@ -224,7 +244,8 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
     renamed_role.name = String::from("cdc_u2");
     engine.alter_role(&renamed_role).await?;
 
-    let auth = auth_lookup(org.clone(), db.clone(), role.clone())
+    let auth = try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -373,7 +394,8 @@ fn second_node_converges_after_applying_cdc_invalidation() -> TestResult {
     let (org, db, role) = node_a
       .seed("wire_t", "wire_db", "wire_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role.clone())
+    let auth = try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
       .identity
       .clone();
     let mut session_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());

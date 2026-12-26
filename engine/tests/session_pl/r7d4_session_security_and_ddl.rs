@@ -12,7 +12,7 @@ use std::{error, future::Future, rc::Rc};
 use anydb_base::{AuthCredential, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, QueryOutcome, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, QueryOutcome, auth::try_auth_lookup,
 };
 use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error};
 use anydb_spi_type::EngineId;
@@ -168,7 +168,9 @@ fn discard_targets_temp_sequences_plans_and_rejects_invalid() -> TestResult {
     let (org, db, role) = engine
       .seed("dt_org", "dt_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     // Invalid DISCARD target must fail via parser AST rejection (42601).
@@ -225,7 +227,9 @@ fn drop_table_same_name_across_schemas_keeps_other_partition_map_intact() -> Tes
     let (org, db, role) = engine
       .seed("pm_org", "pm_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     exec(
@@ -270,7 +274,9 @@ fn alter_role_ast_and_create_role_default_attributes() -> TestResult {
     let (org, db, role) = engine
       .seed("ar_org", "ar_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     // CREATE ROLE defaults to NOLOGIN NOREPLICATION (while CREATE USER defaults to LOGIN NOREPLICATION).
@@ -390,7 +396,9 @@ fn attach_partition_validates_constraints_and_backfills_indexes() -> TestResult 
     let (org, db, role) = engine
       .seed("ap_org", "ap_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     exec(

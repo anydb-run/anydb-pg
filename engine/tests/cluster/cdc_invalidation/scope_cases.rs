@@ -7,7 +7,7 @@ use super::*;
 
 #[test]
 fn org_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
-  use anydb_pg_engine::{PgOrgAuth, auth::auth_lookup};
+  use anydb_pg_engine::{PgOrgAuth, auth::try_auth_lookup};
   use anydb_spi_tenant::EngineAuthSpi;
 
   let rt = rt()?;
@@ -62,7 +62,9 @@ fn org_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
     let renamed_lookup = lookup(&auth, "alice2", "acme_db", "acme2").await?;
     assert_eq!(renamed_lookup.identity.tenant_name.as_ref(), "acme2");
     assert_eq!(renamed_lookup.identity.principal_name.as_ref(), "alice2");
-    drop(auth_lookup(org, db, role));
+    drop(
+      try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids"),
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -84,7 +86,9 @@ fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
 
     let mut site0_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), site0_db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), site0_db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(&mut site0_sess, "CREATE SEQUENCE site_id_seq").await?;
 
@@ -93,7 +97,9 @@ fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
     // not coalesced per batch.
     let mut tpl_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), tpl_db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), tpl_db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(&mut tpl_sess, "CREATE TABLE t_seed (id int8 PRIMARY KEY)").await?;
     for idx in 0..320_usize {
@@ -119,7 +125,9 @@ fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
     );
     let mut dst_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, site0_db, role).identity,
+      try_auth_lookup(org, site0_db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(&mut dst_sess, "CREATE DATABASE site_dst TEMPLATE site_tpl").await?;
     let event_li = drain_after_commit(&mut instance).await?;
@@ -148,7 +156,7 @@ fn table_invalidation_and_do_ddl_loop_reload_evicted_scope() -> TestResult {
     let (org, db, role) = engine
       .seed("do_t", "do_db", "alice", TimeoutCeiling::default())
       .await?;
-    let identity = auth_lookup(org.clone(), db.clone(), role).identity;
+    let identity = try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), identity);
 
     exec(&mut sess, "CREATE ROLE bob WITH LOGIN").await?;
@@ -228,7 +236,9 @@ fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult
       .map_err(|err| err.to_string())?;
     let mut tpl_sess = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(org.clone(), tpl_db, role.clone()).identity,
+      try_auth_lookup(org.clone(), tpl_db, role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(&mut tpl_sess, "CREATE SEQUENCE public.mig_id_seq").await?;
     exec(
@@ -242,7 +252,9 @@ fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
     let mut clone_sess = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      auth_lookup(org.clone(), site0_db, role.clone()).identity,
+      try_auth_lookup(org.clone(), site0_db, role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(&mut clone_sess, "CREATE DATABASE dst_seq TEMPLATE tpl_seq").await?;
     let dst_db = node_b
@@ -253,8 +265,12 @@ fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult
       .into_iter()
       .find(|db| db.name.as_str() == "dst_seq")
       .ok_or("missing cloned dst_seq")?;
-    let mut dst_sess =
-      EmbedSqlSession::new(Rc::clone(&node_b), auth_lookup(org, dst_db, role).identity);
+    let mut dst_sess = EmbedSqlSession::new(
+      Rc::clone(&node_b),
+      try_auth_lookup(org, dst_db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let inserted_id: i64 = scalar(
       &exec(
         &mut dst_sess,
@@ -362,7 +378,9 @@ fn revoke_status_tracks_committed_and_disconnected_sessions() -> TestResult {
       .await?;
     let id = OrgId::new(susp_org.tenant_id);
     let susp_tid = TenantId::new(susp_org.tenant_id).ok_or("zero tenant")?;
-    let mut auth = auth_lookup(susp_org, susp_db, susp_role).identity;
+    let mut auth = try_auth_lookup(susp_org, susp_db, susp_role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let first = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     auth.db_id = DatabaseId::new(991);
     let second = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -409,7 +427,9 @@ fn revoke_status_tracks_committed_and_disconnected_sessions() -> TestResult {
     let (org, db, role) = engine
       .seed("fresh_t", "fresh_db", "app", TimeoutCeiling::default())
       .await?;
-    let mut fresh_auth = auth_lookup(org, db, role).identity;
+    let mut fresh_auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     fresh_auth.tenant_id = susp_tid;
     let fresh = EmbedSqlSession::new(Rc::clone(&engine), fresh_auth);
     engine.apply_invalidation(RuntimeInvalidation::from_key(
@@ -444,7 +464,9 @@ fn user_create_and_delete_never_revoke_the_org() -> TestResult {
       .await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db, role.clone()).identity,
+      try_auth_lookup(org.clone(), db, role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let tenant_id = TenantId::new(org.tenant_id).ok_or("zero tenant")?;
     let caller = anydb_spi_tenant::AuthSession {

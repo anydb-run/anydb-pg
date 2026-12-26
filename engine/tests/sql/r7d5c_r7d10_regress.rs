@@ -4,7 +4,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -25,7 +25,12 @@ fn prepared_plan_survives_unrelated_ddl_and_rebinds_on_table_change() -> TestRes
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let source = AbortSource::new();
     let token = source.token();
     let budget = TimeoutBudget::empty();
@@ -136,7 +141,12 @@ fn ast_control_statements_handle_quotes_comments_and_defaults() -> TestResult {
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let source = AbortSource::new();
     let token = source.token();
     let budget = TimeoutBudget::empty();

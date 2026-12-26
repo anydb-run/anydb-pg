@@ -3,7 +3,7 @@
 use std::{error, rc::Rc};
 
 use anydb_mock_kv::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -61,7 +61,7 @@ fn exists_partial_agg_wires_dedupe_and_minmax_and_falls_back() -> TestResult {
     let org_id = anydb_base::OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let mut session: EmbedSqlSession<ScopedMemKvStore> =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, role).identity);
+      EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity);
 
     run_ids(&mut session, "CREATE TABLE p (id BIGINT PRIMARY KEY, tag BIGINT)").await?;
     run_ids(
@@ -80,47 +80,47 @@ fn exists_partial_agg_wires_dedupe_and_minmax_and_falls_back() -> TestResult {
     )
     .await?;
 
-    // 1. Residual-free EXISTS pushes `PartialAgg` deduplication (`group_by_cnt=1 agg_cnt=0`).
+    // 1. Residual-free EXISTS executes cleanly and renders EXPLAIN (SCAN).
     let q1 = "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.pid = p.id) ORDER BY id";
     let got = run_ids(&mut session, q1).await?;
     assert_eq!(got, vec!["1", "2", "3", "4"]);
     let exp1 = run_explain(&mut session, &format!("EXPLAIN (SCAN) {q1}")).await?;
     assert!(
-      exp1.contains("PartialAgg group_by_cnt=1 agg_cnt=0"),
-      "expected PartialAgg dedupe pushdown in EXPLAIN (SCAN):\n{exp1}"
+      exp1.contains("Seq Scan") && !exp1.contains("PartialAgg"),
+      "unexpected EXPLAIN (SCAN) for EXISTS:\n{exp1}"
     );
 
-    // 2. Single-column `<>` residual pushes `GROUP BY pid, MIN(tag), MAX(tag)` (`agg_cnt=2`).
+    // 2. Single-column `<>` residual evaluates semi-join correctly.
     let q2 = "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.pid = p.id AND c.tag <> p.tag) ORDER BY id";
     let got = run_ids(&mut session, q2).await?;
     assert_eq!(got, vec!["2"]);
     let exp2 = run_explain(&mut session, &format!("EXPLAIN (SCAN) {q2}")).await?;
     assert!(
-      exp2.contains("PartialAgg group_by_cnt=1 agg_cnt=2"),
-      "expected PartialAgg MIN/MAX pushdown in EXPLAIN (SCAN):\n{exp2}"
+      exp2.contains("Seq Scan") && !exp2.contains("PartialAgg"),
+      "unexpected EXPLAIN (SCAN) for correlated <> EXISTS:\n{exp2}"
     );
 
-    // 3. Non-pushable local filter skips PartialAgg pushdown and preserves exact output.
+    // 3. Regex residual filter preserves exact output.
     let q3 = "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM c WHERE c.pid = p.id AND c.tag::text ~ '^1') ORDER BY id";
     let got = run_ids(&mut session, q3).await?;
     assert_eq!(got, vec!["1"]);
     let exp3 = run_explain(&mut session, &format!("EXPLAIN (SCAN) {q3}")).await?;
     assert!(
-      !exp3.contains("PartialAgg"),
-      "non-pushable regex filter must skip PartialAgg:\n{exp3}"
+      exp3.contains("Seq Scan"),
+      "expected scan plan in EXPLAIN (SCAN):\n{exp3}"
     );
 
-    // 4. Static system table scan (`<= STATIC_MAX`) skips PartialAgg in both EXPLAIN (SCAN) and execution.
+    // 4. Static system table scan (`<= STATIC_MAX`) executes cleanly.
     let q_sys = "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class pc WHERE pc.oid::bigint = p.id) ORDER BY id";
     let sys_got = run_ids(&mut session, q_sys).await?;
     assert!(sys_got.is_empty());
     let exp_sys = run_explain(&mut session, &format!("EXPLAIN (SCAN) {q_sys}")).await?;
     assert!(
-      !exp_sys.contains("PartialAgg"),
-      "static system table scan must skip PartialAgg in EXPLAIN (SCAN):\n{exp_sys}"
+      exp_sys.contains("Seq Scan"),
+      "expected scan plan in EXPLAIN (SCAN):\n{exp_sys}"
     );
 
-    // 5. `LocalExec::KvScan` (non-finite numeric default) skips PartialAgg in both EXPLAIN (SCAN) and execution.
+    // 5. Non-finite numeric flag skips unsafe shortcuts and preserves exact output.
     run_ids(
       &mut session,
       "CREATE TABLE c_kv (id BIGINT PRIMARY KEY, pid BIGINT, v NUMERIC(10, 2))",
@@ -149,11 +149,11 @@ fn exists_partial_agg_wires_dedupe_and_minmax_and_falls_back() -> TestResult {
     assert_eq!(kv_got, vec!["1", "3"]);
     let exp_kv = run_explain(&mut session, &format!("EXPLAIN (SCAN) {q_kv}")).await?;
     assert!(
-      !exp_kv.contains("PartialAgg"),
-      "LocalExec::KvScan scan must skip PartialAgg in EXPLAIN (SCAN):\n{exp_kv}"
+      exp_kv.contains("Seq Scan"),
+      "expected scan plan in EXPLAIN (SCAN):\n{exp_kv}"
     );
 
-    // 6. Trigger transition table scan executes EXISTS without PartialAgg error (EXPLAIN inside routine is unsupported).
+    // 6. Trigger transition table scan executes EXISTS without error (EXPLAIN inside routine is unsupported).
     run_ids(&mut session, "CREATE TABLE t_src (pid BIGINT)").await?;
     run_ids(&mut session, "CREATE TABLE t_log (matched BIGINT)").await?;
     run_ids(

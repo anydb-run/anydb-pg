@@ -1,5 +1,5 @@
 //! Compiles one index key expression or partial predicate into the binary
-//! `EXPR_MAGIC` payload shared by DML maintenance and partition remapping.
+//! expression payload shared by DML maintenance and partition remapping.
 
 use core::ops::Range;
 
@@ -17,9 +17,9 @@ use crate::engine::OrgId;
 
 /// Compiles one index expression or predicate into its binary payload.
 ///
-/// Returns `None` for any construct the expression kernel cannot evaluate
-/// deterministically; `CREATE INDEX` rejects such a key with `0A000` because
-/// the storage layer has no SQL-text fallback.
+/// Propagates binder diagnostics directly, reports unsupported constructs
+/// (such as volatile/system functions or non-boolean predicates) as `0A000`,
+/// and surfaces encoding or kernel compilation failures as `XX000`.
 pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
@@ -27,7 +27,7 @@ pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
   table: &TableMeta,
   expr_sql: &str,
   require_bool: bool,
-) -> Option<Vec<u8>> {
+) -> PgResult<Vec<u8>> {
   let schema_name = engine
     .catalog
     .dir
@@ -55,26 +55,36 @@ pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
     bypass_rls: true,
     cap_mask: CapMask::ALL,
   };
-  let plan = match bind_sql(catalog, bind_ctx, role, &sql) {
-    Ok(plan) => plan,
-    Err(err) => {
-      log::warn!("index expression bind failed for `{expr_sql}`: {err}");
-      return None;
-    }
-  };
-  let PlanNode::Project { input, item_li } = plan.node(plan.root())? else {
-    return None;
+  let plan = bind_sql(catalog, bind_ctx, role, &sql)
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+  let Some(PlanNode::Project { input, item_li }) = plan.node(plan.root()) else {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "index expression must compile to a single projection",
+    ));
   };
   if item_li.end.saturating_sub(item_li.start) != 1 {
-    return None;
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "index expression must reference one scalar expression",
+    ));
   }
-  let item = plan.project_item_li.get(item_li.start as usize)?;
+  let item = plan
+    .project_item_li
+    .get(item_li.start as usize)
+    .ok_or_else(|| internal("bound index expression item is missing"))?;
   let root_expr = item.expr;
-  let PlanNode::Scan(scan) = plan.node(*input)? else {
-    return None;
+  let Some(PlanNode::Scan(scan)) = plan.node(*input) else {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "index expression must read directly from the target table",
+    ));
   };
   if scan.table_id != table.table_id {
-    return None;
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "index expression cannot reference another table",
+    ));
   }
   if require_bool
     && plan
@@ -82,7 +92,10 @@ pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
       .get(root_expr.index())
       .is_none_or(|ty| ty.sql_type != SqlType::Bool)
   {
-    return None;
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "index predicate must evaluate to boolean",
+    ));
   }
   let table_col_id_li: Vec<ColId> = table
     .column_li
@@ -92,7 +105,8 @@ pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
     .collect();
   let scan_col_li = plan
     .col_ref_li
-    .get(scan.col_li.start as usize..scan.col_li.end as usize)?;
+    .get(scan.col_li.start as usize..scan.col_li.end as usize)
+    .ok_or_else(|| internal("bound index scan column slice is out of bounds"))?;
   let mut cloner = ExprCloner {
     node_li: &plan.expr_node_li,
     arg_li: &plan.expr_arg_li,
@@ -105,34 +119,46 @@ pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
     memo: vec![None; plan.expr_node_li.len()],
   };
   let root = cloner.map_node(root_expr)?;
-  let raw = match encode_expr_with_params(
+  let raw = encode_expr_with_params(
     &cloner.out_node_li,
     &cloner.out_arg_li,
     root,
     &cloner.param_li,
-  ) {
-    Ok(raw) => raw,
-    Err(err) => {
-      log::warn!("index expression encode failed for `{expr_sql}`: {err:?}");
-      return None;
-    }
-  };
-  if let Err(err) = compile_expr(&raw, table_col_id_li) {
-    log::warn!("index expression compile failed for `{expr_sql}`: {err:?}");
-    return None;
-  }
-  Some(raw)
+  )
+  .map_err(|err| {
+    pg_error(
+      SQLSTATE_INTERNAL_ERROR,
+      format!("index expression encode failed for `{expr_sql}`: {err:?}"),
+    )
+  })?;
+  compile_expr(&raw, table_col_id_li).map_err(|err| {
+    pg_error(
+      SQLSTATE_INTERNAL_ERROR,
+      format!("index expression compile failed for `{expr_sql}`: {err:?}"),
+    )
+  })?;
+  Ok(raw)
 }
 
-/// Whether stored index bytes use the binary `EXPR_MAGIC` layout.
+/// Whether stored index bytes use the binary expression layout.
 pub(super) fn is_binary_expr(raw: &[u8]) -> bool {
-  raw.starts_with(&anydb_index::EXPR_MAGIC.to_le_bytes())
+  anydb_index::is_binary_expr(raw)
 }
 
 /// Remaps one binary expression payload from a parent layout to a child one.
-pub(super) fn remap_expr_raw(parent: &TableMeta, child: &TableMeta, raw: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn remap_expr_raw(
+  parent: &TableMeta,
+  child: &TableMeta,
+  raw: &[u8],
+) -> PgResult<Vec<u8>> {
   if !is_binary_expr(raw) {
-    return None;
+    return Err(pg_error(
+      SQLSTATE_INTERNAL_ERROR,
+      format!(
+        "invalid binary index expression payload on child \"{}\"",
+        child.name
+      ),
+    ));
   }
   let parent_col_li = active_col_li(parent);
   let child_col_li = active_col_li(child);
@@ -148,16 +174,15 @@ pub(super) fn remap_expr_raw(parent: &TableMeta, child: &TableMeta, raw: &[u8]) 
         .map(|ccol| (pcol.col_id, ccol.col_id))
     })
     .collect();
-  match remap_expr_slots(raw, &parent_col_li, &src_to_dst, &child_col_li) {
-    Ok(remapped) => Some(remapped),
-    Err(err) => {
-      log::warn!(
-        "index expression slot remap failed on child `{}`: {err:?}",
+  remap_expr_slots(raw, &parent_col_li, &src_to_dst, &child_col_li).map_err(|err| {
+    pg_error(
+      SQLSTATE_INTERNAL_ERROR,
+      format!(
+        "index expression slot remap failed on child \"{}\": {err:?}",
         child.name
-      );
-      None
-    }
-  }
+      ),
+    )
+  })
 }
 
 /// Active column identifiers in catalog order.
@@ -207,35 +232,47 @@ struct ExprCloner<'a> {
 
 impl ExprCloner<'_> {
   /// Copies one expression node, returning its output identifier.
-  fn map_node(&mut self, id: ExprId) -> Option<ExprId> {
+  fn map_node(&mut self, id: ExprId) -> PgResult<ExprId> {
     let pos = id.index();
     if let Some(mapped) = self.memo.get(pos).copied().flatten() {
-      return Some(ExprId(mapped));
+      return Ok(ExprId(mapped));
     }
-    let node = self.node_li.get(pos)?.clone();
+    let node = self
+      .node_li
+      .get(pos)
+      .ok_or_else(|| internal("expression node index out of bounds"))?
+      .clone();
     let mapped = self.map_one(node)?;
-    let out_index = u32::try_from(self.out_node_li.len()).ok()?;
+    let out_index =
+      u32::try_from(self.out_node_li.len()).map_err(|_| internal("expression node overflow"))?;
     self.out_node_li.push(mapped);
     if self.memo.len() <= pos {
       self.memo.resize(pos + 1, None);
     }
     self.memo[pos] = Some(out_index);
-    Some(ExprId(out_index))
+    Ok(ExprId(out_index))
   }
 
   /// Rewrites one node and its children into the output layout.
-  fn map_one(&mut self, node: ExprNode) -> Option<ExprNode> {
-    Some(match node {
+  fn map_one(&mut self, node: ExprNode) -> PgResult<ExprNode> {
+    Ok(match node {
       ExprNode::Column(slot) => {
-        let col_id = *self.scan_col_li.get(slot as usize)?;
+        let col_id = *self
+          .scan_col_li
+          .get(slot as usize)
+          .ok_or_else(|| internal("expression column slot out of bounds"))?;
         if !self.table_col_id_li.contains(&col_id) {
-          return None;
+          return Err(pg_error(
+            SQLSTATE_INTERNAL_ERROR,
+            "expression column not present in table",
+          ));
         }
         ExprNode::Column(col_id.get())
       }
       ExprNode::Param(slot) => {
         let value = self.param_value(slot)?;
-        let out_slot = u32::try_from(self.param_li.len()).ok()?;
+        let out_slot = u32::try_from(self.param_li.len())
+          .map_err(|_| internal("expression parameter overflow"))?;
         self.param_li.push(value);
         ExprNode::Param(out_slot)
       }
@@ -275,7 +312,10 @@ impl ExprCloner<'_> {
       },
       ExprNode::FuncCall { id, arg_li } => {
         if id.is_sys_func() || is_volatile_func(id) {
-          return None;
+          return Err(pg_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "functions in index expression must be marked IMMUTABLE",
+          ));
         }
         ExprNode::FuncCall {
           id,
@@ -287,27 +327,40 @@ impl ExprCloner<'_> {
   }
 
   /// Copies one argument range into the output argument slice.
-  fn map_arg_range(&mut self, range: Range<u32>) -> Option<Range<u32>> {
+  fn map_arg_range(&mut self, range: Range<u32>) -> PgResult<Range<u32>> {
     let mut mapped = Vec::with_capacity(range.end.saturating_sub(range.start) as usize);
     for pos in range.start as usize..range.end as usize {
-      mapped.push(self.map_node(*self.arg_li.get(pos)?)?);
+      let arg_id = *self
+        .arg_li
+        .get(pos)
+        .ok_or_else(|| internal("expression argument index out of bounds"))?;
+      mapped.push(self.map_node(arg_id)?);
     }
-    let start = u32::try_from(self.out_arg_li.len()).ok()?;
+    let start = u32::try_from(self.out_arg_li.len())
+      .map_err(|_| internal("expression arg start overflow"))?;
     self.out_arg_li.extend(mapped);
-    let end = u32::try_from(self.out_arg_li.len()).ok()?;
-    Some(start..end)
+    let end =
+      u32::try_from(self.out_arg_li.len()).map_err(|_| internal("expression arg end overflow"))?;
+    Ok(start..end)
   }
 
   /// Lowers a `Text` or `Bytea` literal slot into an owned parameter.
-  fn param_value(&self, slot: u32) -> Option<OwnedDatum> {
-    match self.slot_li.get(slot as usize)? {
+  fn param_value(&self, slot: u32) -> PgResult<OwnedDatum> {
+    match self
+      .slot_li
+      .get(slot as usize)
+      .ok_or_else(|| internal("expression literal slot out of bounds"))?
+    {
       Slot::Literal(BoundValue::Text(text)) => {
-        Some(OwnedDatum::Text(LocalHipStr::from(text.as_str())))
+        Ok(OwnedDatum::Text(LocalHipStr::from(text.as_str())))
       }
       Slot::Literal(BoundValue::Bytea(raw)) => {
-        Some(OwnedDatum::Bytea(LocalHipByt::from(raw.as_slice())))
+        Ok(OwnedDatum::Bytea(LocalHipByt::from(raw.as_slice())))
       }
-      _ => None,
+      _ => Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "unsupported literal parameter in index expression",
+      )),
     }
   }
 }

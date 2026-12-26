@@ -7,7 +7,7 @@ use std::{error, rc::Rc, time::Duration};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MeshLockWake;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use ddl_error::run_err;
 use ddl_query::run;
@@ -175,7 +175,10 @@ fn spawn_worker(client: SharedMockClient, cfg: AnyDbConfig) -> WorkerPeer {
           .seed("r7e22_org", "r7e22_db", "alice", TimeoutCeiling::default())
           .await
           .map_err(|err| err.to_string())?;
-        let auth = auth_lookup(org, db, role).identity.clone();
+        let auth = try_auth_lookup(org, db, role)
+          .expect("auth lookup requires non-zero tenant and role ids")
+          .identity
+          .clone();
         Ok(EmbedSqlSession::new(engine, auth))
       }
       .await;
@@ -232,7 +235,10 @@ async fn thread_fixture() -> Result<ThreadFixture, Box<dyn error::Error>> {
   let (org, db, role) = engine
     .seed("r7e22_org", "r7e22_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, db, role).identity.clone();
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let session = EmbedSqlSession::new(engine, auth);
   let worker = spawn_worker(client.clone(), cfg);
   Ok(ThreadFixture {
@@ -279,7 +285,10 @@ async fn cross_core_pair() -> Result<
   let (org, db, role) = core_a
     .seed("r7e11_org", "r7e11_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, db, role).identity.clone();
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let s1 = EmbedSqlSession::new(Rc::clone(&core_a), auth.clone());
   let s2 = EmbedSqlSession::new(Rc::clone(&core_b), auth);
   Ok((core_a, core_b, s1, s2))

@@ -510,7 +510,7 @@ pub(crate) fn cron_view_entries() -> Vec<ViewEntry> {
         ],
       },
       query_sql: String::from(
-        "SELECT CAST(job_id AS bigint) AS jobid, fire_sec AS runid, CAST('' AS text) AS job_pid, CAST('' AS text) AS database, CAST('' AS text) AS username, CAST('' AS text) AS command, CASE WHEN ok THEN 'succeeded' ELSE 'failed' END AS status, COALESCE(err_msg, '') AS return_message, CAST(fire_sec * 1000000 AS bigint) AS start_time, CAST(finished_sec * 1000000 AS bigint) AS end_time FROM anydb.cron_run",
+        "SELECT CAST(job_id AS bigint) AS jobid, fire_sec AS runid, CAST('' AS text) AS job_pid, CAST('' AS text) AS database, CAST('' AS text) AS username, CAST('' AS text) AS command, CASE state WHEN 1 THEN 'succeeded' WHEN 0 THEN 'running' ELSE 'failed' END AS status, COALESCE(err_msg, '') AS return_message, CAST(fire_sec * 1000000 AS bigint) AS start_time, CAST(finished_sec * 1000000 AS bigint) AS end_time FROM anydb.cron_run",
       ),
       materialized: false,
       backing_table: None,

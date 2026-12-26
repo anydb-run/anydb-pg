@@ -11,7 +11,7 @@ use anydb_fts::{
   key::{GinConfig, GinKeySpace},
 };
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_store::index_range;
@@ -57,7 +57,7 @@ fn gin_insert_delete_and_copy_use_pd_tso_generations() -> TestResult {
     let (org, db, role) = engine
       .seed("gin_tso_org", "gin_tso_db", "gin_user", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity.clone();
+    let auth = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     exec(

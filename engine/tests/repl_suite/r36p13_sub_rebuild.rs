@@ -237,7 +237,10 @@ async fn r36p13_public_ddl_invalidation_keeps_active_subscription_running() -> i
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     run_sql(
       &mut session,
@@ -308,7 +311,10 @@ async fn r36p13_drop_removes_pending_recovery_row_family() -> io::Result<()> {
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     run_sql(
       &mut session,
@@ -357,7 +363,10 @@ async fn r36p23_confirmed_commit_recovery_applies_after_restart() -> io::Result<
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let baseline = engine.committed_usage(org_id, db_id);
 
     let refresh_key = b"r36p23_refresh_sync".to_vec();
@@ -490,7 +499,10 @@ async fn vector_engine_setup(
     .await?;
   let org_id = OrgId::new(org.tenant_id);
   let db_id = database.db_id;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   run_sql(&mut session, "CREATE EXTENSION IF NOT EXISTS vector").await?;
   run_sql(

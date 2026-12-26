@@ -10,7 +10,7 @@ use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{ConstraintKind, SYS_META_OBJ, TableMeta, table_range};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
 use hio::MockRuntime;
@@ -43,7 +43,10 @@ async fn new_session_on(
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok((engine.clone(), EmbedSqlSession::new(engine, auth)))
 }
 
@@ -66,7 +69,10 @@ async fn new_probe_session_on(
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok((
     metric,
     Rc::clone(&engine),

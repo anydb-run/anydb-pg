@@ -597,7 +597,7 @@ fn begin_prepare_rejected_and_logical_message_consumed() {
           flag: 0,
           lsn: 4,
           prefix: "anydb",
-          content: Some(b"payload"),
+          content: b"payload",
         }),
         &mut sink,
       )

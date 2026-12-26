@@ -8,11 +8,9 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{
   BindContext, CatalogSnapshotView, NoStatsCatalog, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID,
-  PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
+  PlanId, PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
   ir::{BoundValue, Slot},
-  opt::{
-    LocalExec, PushdownSplitter, ScanPushdown, SplitterCtx, factor_or_predicates, reorder_join,
-  },
+  opt::{factor_or_predicates, reorder_join},
 };
 use anydb_sql_dialect::PgDialect;
 use hipstr::LocalHipStr;
@@ -258,7 +256,7 @@ fn find_pred(plan: &PlanIr) -> Result<ExprId, Box<dyn error::Error>> {
 }
 
 #[test]
-fn q19_or_common_predicates_reach_lineitem_tikv_selection() -> TestResult {
+fn q19_or_common_predicates_reach_lineitem_filter() -> TestResult {
   let fixture = Fixture::new();
   let mut plan = bind(&fixture, Q19_SQL)?;
   let report = reorder_join(&mut plan, &NoStatsCatalog);
@@ -283,29 +281,43 @@ fn q19_or_common_predicates_reach_lineitem_tikv_selection() -> TestResult {
     "common lineitem predicates must leave the cross-table OR: {on_text:?}"
   );
 
-  let splitter = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default());
-  let leaf_li = splitter.split_per_leaf(plan.root())?;
-  let lineitem = leaf_li
-    .iter()
-    .find(|leaf| leaf.table_id == Some(TableId::new(1)))
-    .ok_or("lineitem leaf must be present")?;
-  let selection = lineitem
-    .plan
-    .exec_li
-    .iter()
-    .find_map(|exec| match exec {
-      ScanPushdown::Selection { pred_li } => Some(pred_li),
-      _ => None,
-    })
-    .ok_or("lineitem must have a pushed Selection")?;
+  let mut lineitem_id = None;
+  let mut selection = Vec::new();
+  for (idx, node) in plan.node_li.iter().enumerate() {
+    if let PlanNode::Scan(scan) = node
+      && scan.table_id == TableId::new(1)
+    {
+      lineitem_id = u32::try_from(idx).ok().map(PlanId);
+      if let Some(filter) = scan.filter {
+        selection.push(filter);
+      }
+    }
+  }
+  let mut frontier = lineitem_id.into_iter().collect::<Vec<_>>();
+  while let Some(target) = frontier.pop() {
+    for (idx, node) in plan.node_li.iter().enumerate() {
+      if let PlanNode::Filter { input, pred } = node
+        && *input == target
+      {
+        selection.push(*pred);
+        if let Ok(next_id) = u32::try_from(idx) {
+          frontier.push(PlanId(next_id));
+        }
+      }
+    }
+  }
+  assert!(
+    !selection.is_empty(),
+    "lineitem scan must have pushed filter predicates"
+  );
   assert!(
     selection
       .iter()
       .any(|&pred| count_func(&plan, pred, |id| id == FuncId::Rtrim) > 0),
-    "lineitem pushed Selection must carry bpchar Rtrim predicates: {selection:?}"
+    "lineitem pushed filter must carry bpchar Rtrim predicates: {selection:?}"
   );
   let mut selection_text = Vec::new();
-  for &pred in selection {
+  for pred in selection {
     selection_text.extend(text_literals(&plan, pred));
   }
   assert!(
@@ -314,20 +326,11 @@ fn q19_or_common_predicates_reach_lineitem_tikv_selection() -> TestResult {
       .any(|text| text == "DELIVER IN PERSON")
       && selection_text.iter().any(|text| text == "AIR")
       && selection_text.iter().any(|text| text == "AIR REG"),
-    "lineitem TiKV Selection must carry the shared ship predicates: {selection_text:?}"
+    "lineitem filter must carry the shared ship predicates: {selection_text:?}"
   );
   assert!(
     !selection_text.iter().any(|text| text.starts_with("Brand#")),
-    "lineitem TiKV Selection must not carry part-side filters: {selection_text:?}"
-  );
-  assert!(
-    !lineitem
-      .plan
-      .local_li
-      .iter()
-      .any(|local| matches!(local, LocalExec::LocalFilter { .. })),
-    "lineitem must not keep a local filter: {:?}",
-    lineitem.plan.local_li
+    "lineitem filter must not carry part-side filters: {selection_text:?}"
   );
   Ok(())
 }

@@ -5,7 +5,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use ddl::new_session;
 use ddl_error::run_err;
 use ddl_query::{cell, run};
@@ -26,7 +26,10 @@ async fn session_pair() -> Result<
   let (org, db, role) = engine
     .seed("r7d21_org", "r7d21_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, db, role).identity.clone();
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   let s2 = EmbedSqlSession::new(engine, auth);
   Ok((s1, s2))

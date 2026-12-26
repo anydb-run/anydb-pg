@@ -21,7 +21,7 @@ use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig};
 #[cfg(feature = "builtin_all")]
 use anydb_pg_engine::{
-  EmbedSqlSession, QueryOutcome, auth::auth_lookup, plugin_host::EmbedPluginHost,
+  EmbedSqlSession, QueryOutcome, auth::try_auth_lookup, plugin_host::EmbedPluginHost,
 };
 #[cfg(feature = "builtin_all")]
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
@@ -540,7 +540,7 @@ fn pg4_06_uncommitted_extension_is_invisible_and_drop_session_leaves_no_dirty_ro
     let (org, db, role) = core_a
       .seed("pg406_org", "pg406_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db.clone(), role).identity;
+    let auth = try_auth_lookup(org, db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let org_id = OrgId::new(auth.tenant_id.get());
     let db_id = db.db_id;
 

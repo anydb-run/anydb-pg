@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, SYS_ADVISORY_LOCK, table_boundary, table_prefix_with};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_kv::{KvErr, KvStore};
 use hio::MockRuntime;
@@ -56,7 +56,9 @@ fn r11k3_rollback_cleans_pending_table_lock_for_new_session() -> TestResult {
     let (org, database, role) = engine
       .seed("r11k3_org", "r11k3_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity;
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut other = EmbedSqlSession::new(Rc::clone(&engine), auth);
     run_sql(&mut session, "CREATE TABLE t (id int4)").await?;
@@ -115,7 +117,9 @@ fn r11k3_disconnect_cleans_pending_table_lock_for_new_session() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, database, role).identity;
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     {
       let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
       run_sql(&mut session, "CREATE TABLE t (id int4)").await?;

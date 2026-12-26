@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use hio::MockRuntime;
 
 use crate::{encoded::run_row_li, support};
@@ -36,7 +36,8 @@ impl Fixture {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let lookup = auth_lookup(org, database, role);
+    let lookup = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids");
     let session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
     Ok(Self { session })
   }

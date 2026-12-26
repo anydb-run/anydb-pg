@@ -10,7 +10,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use anydb_store::row_prefix;
@@ -67,7 +67,9 @@ impl Fixture {
     let db_id = database.db_id;
     let session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, database, role).identity,
+      try_auth_lookup(org, database, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut fixture = Self {
       engine,

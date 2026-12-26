@@ -112,7 +112,8 @@ async fn r36p12_refresh_publication_reconciles_relations_and_cursors() -> io::Re
     let (org, database, role) = engine
       .seed("r36p12", "r36p12_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role)
+    let auth = try_auth_lookup(org.clone(), database.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);

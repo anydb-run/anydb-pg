@@ -13,7 +13,7 @@ use anydb_catalog::{DatabaseMeta, TableMeta};
 use anydb_exec::{TABLE_STAT_COL, stats_key};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::HioSpill,
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, EngineCtx, auth::try_auth_lookup, tier2::HioSpill,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plan::stats::decode_analyze_resp;
@@ -46,7 +46,8 @@ async fn new_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn erro
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let lookup = auth_lookup(org, database, role);
+  let lookup = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids");
   Ok(EmbedSqlSession::new(engine, lookup.identity))
 }
 
@@ -76,7 +77,8 @@ impl TestEngine {
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let lookup = auth_lookup(org.clone(), database.clone(), role);
+    let lookup = try_auth_lookup(org.clone(), database.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids");
     let session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
     Ok(Self {
       engine,
@@ -122,7 +124,8 @@ impl TestEngine {
       &format!("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {name}"),
     )
     .await?;
-    let lookup = auth_lookup(self.org.clone(), self.database.clone(), role);
+    let lookup = try_auth_lookup(self.org.clone(), self.database.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids");
     Ok(EmbedSqlSession::new(
       Rc::clone(&self.engine),
       lookup.identity,
@@ -162,7 +165,7 @@ fn text_li(row_li: &[EncodedRow]) -> Vec<String> {
 }
 
 #[test]
-fn explain_tikv_renders_splitter_pushdown_and_analyze_stat() -> TestResult {
+fn explain_scan_renders_plan_and_analyze_stat() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let mut te = TestEngine::new_copr().await?;
@@ -186,12 +189,10 @@ fn explain_tikv_renders_splitter_pushdown_and_analyze_stat() -> TestResult {
       .await?,
     );
     assert!(
-      scan_li.iter().any(|line| line.contains("TableScan")),
-      "planned pushdown must expose its scan: {scan_li:?}"
-    );
-    assert!(
-      scan_li.iter().any(|line| line.contains("Selection")),
-      "planned pushdown must expose the pushed predicate: {scan_li:?}"
+      scan_li
+        .iter()
+        .any(|line| line.contains("Seq Scan on metrics")),
+      "planned explain must expose its scan: {scan_li:?}"
     );
 
     let analyze_li = text_li(
@@ -203,13 +204,15 @@ fn explain_tikv_renders_splitter_pushdown_and_analyze_stat() -> TestResult {
       .await?,
     );
     assert!(
-      analyze_li.iter().any(|line| line.contains("TableScan")),
-      "analyzed scan must keep the pushdown plan: {analyze_li:?}"
+      analyze_li
+        .iter()
+        .any(|line| line.contains("Seq Scan on metrics")),
+      "analyzed scan must keep the scan plan: {analyze_li:?}"
     );
     assert!(
       analyze_li
         .iter()
-        .any(|line| line.contains("ExecStats request_cnt=") && !line.contains("request_cnt=0")),
+        .any(|line| line.contains("ScanStats request_cnt=") && !line.contains("request_cnt=0")),
       "executed scan must publish real runtime counters: {analyze_li:?}"
     );
 

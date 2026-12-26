@@ -384,7 +384,7 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
   new_index.unique = def.unique;
   new_index.nulls_not_distinct = def.nulls_not_distinct;
   // Every key expression and partial predicate must compile into the binary
-  // `EXPR_MAGIC` layout: DML maintenance has no SQL-text fallback, so an
+  // expression layout: DML maintenance has no SQL-text fallback, so an
   // unsupported construct is rejected before any metadata or backfill work.
   let expr_raw = if expr_li.is_empty() {
     None
@@ -401,30 +401,26 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
         "index expression source is missing",
       )
     })?;
-    Some(
-      compile_index_expr_bytes(engine, auth, catalog, &table_meta, expr_sql, false).ok_or_else(
-        || {
-          pg_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            "index expression is not supported",
-          )
-        },
-      )?,
-    )
+    Some(compile_index_expr_bytes(
+      engine,
+      auth,
+      catalog,
+      &table_meta,
+      expr_sql,
+      false,
+    )?)
   };
   let pred_raw = match def.where_clause {
     Some(expr) => {
       let pred_sql = arena.expr(expr).span().slice(sql);
-      Some(
-        compile_index_expr_bytes(engine, auth, catalog, &table_meta, pred_sql, true).ok_or_else(
-          || {
-            pg_error(
-              SQLSTATE_FEATURE_NOT_SUPPORTED,
-              "index predicate is not supported",
-            )
-          },
-        )?,
-      )
+      Some(compile_index_expr_bytes(
+        engine,
+        auth,
+        catalog,
+        &table_meta,
+        pred_sql,
+        true,
+      )?)
     }
     None => None,
   };

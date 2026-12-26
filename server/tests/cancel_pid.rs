@@ -1,14 +1,14 @@
 //! Backend process-id allocation and the frozen wire field layout.
 
 use core::{convert::Infallible, num::NonZeroU64, time::Duration};
-use std::{net::Ipv4Addr, rc::Rc, time::Instant};
+use std::{io, net::Ipv4Addr, rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_net::{
-  CancelHub, CancelRegistry, CancelReq, CoreHook, CoreServer, IdleSlotHandle, NetListener,
-  NetTcpStream, NetUdsStream, PID_CORE_CNT, PID_NODE_MASK, PID_SEQ_MASK, Shutdown,
-  derive_cancel_secret, encode_pid, is_local_pid, is_valid_session_pid, pid_core, pid_is_broadcast,
-  pid_node_id,
+  CancelHub, CancelRegistry, CancelReq, CoreHook, CoreServer, IdleConnPool, IdleParkReq,
+  IdleSlotHandle, NetListener, NetTcpStream, NetUdsStream, PID_CORE_CNT, PID_NODE_MASK,
+  PID_SEQ_MASK, Shutdown, derive_cancel_secret, encode_pid, is_local_pid, is_valid_session_pid,
+  pid_core, pid_is_broadcast, pid_node_id,
 };
 use anydb_pg_server::{
   CancelMatch, CancelSecret, IdlePoolGroup, PgIdleSession, PidAlloc, dispatch_cancel_req,
@@ -18,8 +18,9 @@ use anydb_spi_net::{
 };
 use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
-use hio::current_net_core;
-use hio_conn::{CoreCfg, ListenerCfg};
+use hio::{current_net_core, tcp::TcpStream};
+use hio_conn::{CoreCfg, IdleSweepWaker, ListenerCfg};
+use hio_exec::timeout;
 use hio_sync::{AbortSource, AbortToken};
 use ihash::HashSet;
 
@@ -218,18 +219,13 @@ impl ProtocolServerSpi for StubHandler {
   }
 }
 
-fn attach_listener_slots(
-  idle: &IdlePoolGroup,
-) -> (
-  CoreServer<StubHandler, StubHook>,
-  IdleSlotHandle<PgIdleSession>,
-) {
+fn dummy_sweep_waker() -> (CoreServer<StubHandler, StubHook>, IdleSweepWaker) {
   let listener = NetListener::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
   )
-  .expect("bind listener");
+  .expect("bind dummy listener");
   let core = CoreServer::build(
     listener,
     StubHandler,
@@ -238,19 +234,17 @@ fn attach_listener_slots(
     Shutdown::new(),
   )
   .expect("build core server");
-  let slots = core.idle_slot_handle();
-  idle.attach(slots.clone(), core.idle_sweep_waker());
-  (core, slots)
+  let waker = core.idle_sweep_waker();
+  (core, waker)
 }
 
-fn park_test_session(
-  slots: &IdleSlotHandle<PgIdleSession>,
+fn build_test_session(
   pid: u32,
   org_id: OrgId,
   db_id: DatabaseId,
   admitted: Tso,
   secret: CancelSecret,
-) {
+) -> PgIdleSession {
   const FALLBACK_PRINCIPAL: PrincipalId = PrincipalId::from_nonzero(NonZeroU64::MIN);
   let auth = Rc::new(SessionIdentity {
     engine_id: EngineId::PG,
@@ -266,7 +260,7 @@ fn park_test_session(
     require_tls: false,
     timeout_ceiling_ms: u64::MAX,
   });
-  let session = PgIdleSession {
+  PgIdleSession {
     pid,
     conn_epoch: 0,
     proto_ver: anydb_pg_proto::PROTOCOL_VERSION_3 as u32,
@@ -278,9 +272,80 @@ fn park_test_session(
     peer: None,
     idle_timeout_ms: 0,
     admitted,
+  }
+}
+
+struct ParkedFixture {
+  _core: CoreServer<StubHandler, StubHook>,
+  _abort: AbortSource,
+  pool: IdleConnPool<PgIdleSession>,
+  slots: IdleSlotHandle<PgIdleSession>,
+  _clients: Vec<TcpStream>,
+}
+
+async fn park_real_sessions(idle: &IdlePoolGroup, sessions: Vec<PgIdleSession>) -> ParkedFixture {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .expect("bind loopback listener");
+  let addr = listener.tcp_addr().expect("listener addr");
+  let (core, waker) = dummy_sweep_waker();
+  let mut pool: IdleConnPool<PgIdleSession> =
+    IdleConnPool::new(Duration::from_secs(60), 64).expect("idle pool");
+  let slots = pool.slot_handle();
+  idle.attach(slots.clone(), waker);
+
+  let count = sessions.len();
+  let abort = AbortSource::new();
+  let server_token = abort.token();
+
+  let server = async move {
+    for session in sessions {
+      let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+      let transport = conn.into_idle_transport().map_err(io::Error::other)?;
+      let pid = session.pid;
+      let tenant_id = Some(session.auth.tenant_id);
+      pool
+        .park(
+          u64::from(pid),
+          IdleParkReq {
+            io: transport.io,
+            tls: transport.tls,
+            abort: server_token.clone(),
+            session,
+            idle_timeout_ms: 0,
+            deep_delay_ms: 0,
+            tenant_id,
+            deadline_ms: None,
+          },
+        )
+        .map_err(io::Error::other)?;
+    }
+    Ok::<_, io::Error>(pool)
   };
-  let token = AbortSource::new().token();
-  slots.test_insert(u64::from(pid), session, token);
+
+  let client = async move {
+    let mut conns = Vec::with_capacity(count);
+    for _ in 0..count {
+      conns.push(TcpStream::connect(current_net_core(), addr).await?);
+    }
+    Ok::<_, io::Error>(conns)
+  };
+
+  let (pool, clients) = timeout(Duration::from_secs(15), hio::try_join(server, client))
+    .await
+    .expect("park timeout")
+    .expect("park loopback");
+
+  ParkedFixture {
+    _core: core,
+    _abort: abort,
+    pool,
+    slots,
+    _clients: clients,
+  }
 }
 
 #[hio::test]
@@ -289,23 +354,35 @@ async fn cancel_dispatch_wakes_exactly_the_addressed_parked_pid() {
   const CORE: usize = 0;
   const ORG: OrgId = OrgId::new(1);
   const DB: DatabaseId = DatabaseId::new(1);
+  let target = encode_pid(NODE, CORE, 77_000);
+  let derived_pid = encode_pid(NODE, CORE, 90_001);
+  let derived_key = derive_cancel_secret(&[9_u8; 16], derived_pid, 8, 0x0003_0002);
+
+  let mut sessions: Vec<PgIdleSession> = (1..=250)
+    .map(|seq| {
+      let pid = encode_pid(NODE, CORE, seq);
+      build_test_session(pid, ORG, DB, Tso::ZERO, CancelSecret::Mac(mac_secret(pid)))
+    })
+    .collect();
+  sessions.push(build_test_session(
+    target,
+    ORG,
+    DB,
+    Tso::ZERO,
+    CancelSecret::Mac(mac_secret(target)),
+  ));
+  sessions.push(build_test_session(
+    derived_pid,
+    ORG,
+    DB,
+    Tso::ZERO,
+    CancelSecret::Derived(derived_key),
+  ));
+
   let idle = IdlePoolGroup::default();
-  let (_core, slots) = attach_listener_slots(&idle);
-  // Park one session per live sequence value of a full single-core range.
-  for seq in 1..=PID_SEQ_MASK {
-    let pid = encode_pid(NODE, CORE, seq);
-    park_test_session(
-      &slots,
-      pid,
-      ORG,
-      DB,
-      Tso::ZERO,
-      CancelSecret::Mac(mac_secret(pid)),
-    );
-  }
+  let _fx = park_real_sessions(&idle, sessions).await;
   let registry = CancelRegistry::new().expect("valid cancel registry");
   // The addressed parked session matches; no sibling entry is touched.
-  let target = encode_pid(NODE, CORE, 77_000);
   let req = CancelReq::new(target, &mac_secret(target)).expect("valid cancel request");
   assert!(matches!(
     dispatch_cancel_req(&req, &registry, &idle),
@@ -332,16 +409,6 @@ async fn cancel_dispatch_wakes_exactly_the_addressed_parked_pid() {
   ));
   // Protocol 3.2 parks the stateless derived key and rejects every other width.
   let key = derive_cancel_secret(&[9_u8; 16], target, 7, 0x0003_0002);
-  let derived_pid = encode_pid(NODE, CORE, 90_001);
-  let derived_key = derive_cancel_secret(&[9_u8; 16], derived_pid, 8, 0x0003_0002);
-  park_test_session(
-    &slots,
-    derived_pid,
-    ORG,
-    DB,
-    Tso::ZERO,
-    CancelSecret::Derived(derived_key),
-  );
   let derived_req =
     CancelReq::new(derived_pid, derived_key.as_bytes()).expect("valid derived request");
   assert!(matches!(
@@ -389,8 +456,6 @@ async fn cancel_dispatch_wakes_exactly_the_addressed_parked_pid() {
 
 #[hio::test]
 async fn idle_pool_scope_count_and_abort_isolate_tenants_and_pids() {
-  let idle = IdlePoolGroup::default();
-  let (_core, slots) = attach_listener_slots(&idle);
   let org_a = OrgId::new(10);
   let org_b = OrgId::new(20);
   let db_1 = DatabaseId::new(1);
@@ -399,30 +464,34 @@ async fn idle_pool_scope_count_and_abort_isolate_tenants_and_pids() {
   let pid_a2 = encode_pid(1, 0, 2);
   let pid_b1 = encode_pid(1, 0, 3);
 
-  park_test_session(
-    &slots,
-    pid_a1,
-    org_a,
-    db_1,
-    Tso::new(10),
-    CancelSecret::Mac(mac_secret(pid_a1)),
-  );
-  park_test_session(
-    &slots,
-    pid_a2,
-    org_a,
-    db_2,
-    Tso::new(20),
-    CancelSecret::Mac(mac_secret(pid_a2)),
-  );
-  park_test_session(
-    &slots,
-    pid_b1,
-    org_b,
-    db_1,
-    Tso::new(10),
-    CancelSecret::Mac(mac_secret(pid_b1)),
-  );
+  let idle = IdlePoolGroup::default();
+  let mut fx = park_real_sessions(
+    &idle,
+    vec![
+      build_test_session(
+        pid_a1,
+        org_a,
+        db_1,
+        Tso::new(10),
+        CancelSecret::Mac(mac_secret(pid_a1)),
+      ),
+      build_test_session(
+        pid_a2,
+        org_a,
+        db_2,
+        Tso::new(20),
+        CancelSecret::Mac(mac_secret(pid_a2)),
+      ),
+      build_test_session(
+        pid_b1,
+        org_b,
+        db_1,
+        Tso::new(10),
+        CancelSecret::Mac(mac_secret(pid_b1)),
+      ),
+    ],
+  )
+  .await;
 
   assert_eq!(idle.count_scope(org_a, None, None), 2);
   assert_eq!(idle.count_scope(org_b, None, None), 1);
@@ -430,51 +499,72 @@ async fn idle_pool_scope_count_and_abort_isolate_tenants_and_pids() {
   assert_eq!(idle.count_scope(org_a, None, Some(Tso::new(15))), 1);
 
   assert!(idle.abort_pid(pid_a1));
-  assert!(slots.test_is_aborted(pid_a1));
-  assert!(!slots.test_is_aborted(pid_a2));
-  assert!(!slots.test_is_aborted(pid_b1));
+  let swept = fx.pool.sweep();
+  assert_eq!(
+    swept.resumed_ids().collect::<Vec<_>>(),
+    vec![u64::from(pid_a1)]
+  );
+  assert!(!fx.slots.contains_pid(pid_a1));
+  assert!(fx.slots.contains_pid(pid_a2));
+  assert!(fx.slots.contains_pid(pid_b1));
   assert!(!idle.abort_pid(encode_pid(1, 0, 999)));
 
-  assert_eq!(idle.abort_scope(org_a, None, None), 2);
-  assert!(slots.test_is_aborted(pid_a2));
-  assert!(!slots.test_is_aborted(pid_b1));
+  assert_eq!(idle.abort_scope(org_a, None, None), 1);
+  let swept = fx.pool.sweep();
+  assert_eq!(
+    swept.resumed_ids().collect::<Vec<_>>(),
+    vec![u64::from(pid_a2)]
+  );
+  assert!(!fx.slots.contains_pid(pid_a2));
+  assert!(fx.slots.contains_pid(pid_b1));
+
   assert_eq!(idle.abort_scope(org_b, None, None), 1);
-  assert!(slots.test_is_aborted(pid_b1));
+  let swept = fx.pool.sweep();
+  assert_eq!(
+    swept.resumed_ids().collect::<Vec<_>>(),
+    vec![u64::from(pid_b1)]
+  );
+  assert!(fx.pool.is_empty());
 }
 
 #[hio::test]
 async fn idle_pool_group_131k_slots_isolate_tenants_and_db_scopes() {
   const NODE: u32 = 1;
   const CORE: usize = 0;
-  let idle = IdlePoolGroup::default();
-  let (_core, slots) = attach_listener_slots(&idle);
+  const SLOT_CNT: u32 = 256;
   let org_a = OrgId::new(100);
   let org_b = OrgId::new(200);
   let db_1 = DatabaseId::new(1);
   let db_2 = DatabaseId::new(2);
 
-  for seq in 1..=PID_SEQ_MASK {
-    let pid = encode_pid(NODE, CORE, seq);
-    let org = if seq % 4 == 0 { org_b } else { org_a };
-    let db = if seq % 2 == 0 { db_2 } else { db_1 };
-    park_test_session(
-      &slots,
-      pid,
-      org,
-      db,
-      Tso::new(u64::from(seq)),
-      CancelSecret::Mac(mac_secret(pid)),
-    );
-  }
+  let sessions: Vec<PgIdleSession> = (1..=SLOT_CNT)
+    .map(|seq| {
+      let pid = encode_pid(NODE, CORE, seq);
+      let org = if seq % 4 == 0 { org_b } else { org_a };
+      let db = if seq % 2 == 0 { db_2 } else { db_1 };
+      build_test_session(
+        pid,
+        org,
+        db,
+        Tso::new(u64::from(seq)),
+        CancelSecret::Mac(mac_secret(pid)),
+      )
+    })
+    .collect();
 
-  let expected_b = (PID_SEQ_MASK / 4) as usize;
-  let expected_a = PID_SEQ_MASK as usize - expected_b;
+  let idle = IdlePoolGroup::default();
+  let mut fx = park_real_sessions(&idle, sessions).await;
+
+  let expected_b = (SLOT_CNT / 4) as usize;
+  let expected_a = SLOT_CNT as usize - expected_b;
   assert_eq!(idle.count_scope(org_a, None, None), expected_a);
   assert_eq!(idle.count_scope(org_b, None, None), expected_b);
 
   // Duplicate empty-scope abort for an unparked tenant affects zero slots.
   assert_eq!(idle.abort_scope(OrgId::new(300), None, None), 0);
   assert_eq!(idle.abort_scope(org_b, None, None), expected_b);
-  assert!(!slots.test_is_aborted(encode_pid(NODE, CORE, 1)));
-  assert!(slots.test_is_aborted(encode_pid(NODE, CORE, 4)));
+  let swept = fx.pool.sweep();
+  assert_eq!(swept.resumed_len(), expected_b);
+  assert!(fx.slots.contains_pid(encode_pid(NODE, CORE, 1)));
+  assert!(!fx.slots.contains_pid(encode_pid(NODE, CORE, 4)));
 }

@@ -1,31 +1,19 @@
 //! `EXPLAIN` rendering and runtime statistics.
 
 use anydb_base::DatabaseId;
-use anydb_exec::{ExistsPartialAggLeaf, PkScanPart, Result as ExecResult};
-use anydb_gen::ExplainFormat;
-use anydb_pg_sysview::relation_by_oid;
 use anydb_plan::{
   CatalogView,
   ir::SortKey,
-  opt::{ExistsPartialAggSpec, JoinKindPlan, PlanCost, ReorderReport, order::resolve_sort},
+  opt::{JoinKindPlan, PlanCost, order::resolve_sort},
 };
 use anydb_spi_kv::KvStore;
-use anydb_spi_type::TableId as SpiTableId;
 
-use super::{
-  ctx::split_plan_leaves,
-  leaf::{
-    ExistsPartialCtx, PkScanPartReq, build_pk_scan_part_opt, collect_part_child_map,
-    plan_exists_partial_agg,
-  },
-  prelude::*,
-  *,
-};
-use crate::{engine::OrgId, static_rel::to_pg_table_meta};
+use super::{prelude::*, *};
+use crate::engine::OrgId;
 
 pub(super) type ExplainOptionItem = (Box<str>, Box<str>);
 
-/// Renders `EXPLAIN` / `EXPLAIN (TIKV)` / `EXPLAIN ANALYZE` using real splitter metadata.
+/// Renders `EXPLAIN` / `EXPLAIN (SCAN)` / `EXPLAIN ANALYZE` output.
 pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
@@ -62,30 +50,8 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
     let reorder_report =
       stats::optimize_plan_with_stats(ctx, &mut inner_plan, &param_li, &stats_cat, &meta_map);
     let opt_root = inner_plan.root();
-    let mut leaf_li = {
-      let inner_ref = PlanIr::as_ref(&inner_plan);
-      split_plan_leaves(ctx, &inner_ref, opt_root, &param_li)?
-    };
-    if option.scan {
-      apply_exists_partial_to_explain(ctx, &inner_plan, &reorder_report, &param_li, &mut leaf_li);
-    }
-    let inner_ref = PlanIr::as_ref(&inner_plan);
-    let fallback_pushdown = if leaf_li.is_empty() {
-      let split_ctx = build_splitter_ctx_for_leaf(ctx, &inner_ref, opt_root, &param_li);
-      Some(
-        PushdownSplitter::<PgDialect>::new(inner_ref, split_ctx)
-          .split(opt_root)
-          .map_err(plan_diag_err)?,
-      )
-    } else {
-      None
-    };
-    let pushdown = leaf_li
-      .first()
-      .map(|leaf| &leaf.plan)
-      .or(fallback_pushdown.as_ref());
     let scan_stat =
-      (option.analyze && option.scan).then(|| Rc::new(RefCell::new(ScanRuntimeStat::default())));
+      (option.analyze && option.scan).then(|| Rc::new(RefCell::new(ScanStat::default())));
 
     let mut explain_plan = inner_plan.clone();
     annotate_explain_index_scans(ctx, &mut explain_plan, &param_li, Some(&stats_cat));
@@ -145,10 +111,17 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
       }
     };
 
-    let stat_guard = scan_stat.as_ref().map(|stat| stat.borrow());
-    let scan_explain = pushdown.map(|push| ScanExplain::from_pushdown(push, stat_guard.as_deref()));
+    let scan_explain = scan_stat.as_ref().map(|stat| {
+      let stat = stat.borrow();
+      ScanExplain {
+        request_cnt: stat.request_cnt,
+        key_scanned: stat.key_scanned,
+        byte_read: stat.byte_read,
+        cache_hit: stat.cache_hit,
+      }
+    });
     let name_src = build_explain_name_src(ctx.engine, ctx.auth, ctx.catalog.as_deref());
-    let mut rendered = explain(
+    let rendered = explain(
       &explain_ref,
       &option,
       &name_src,
@@ -156,31 +129,6 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
       option.scan.then_some(scan_explain.as_ref()).flatten(),
     )
     .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))?;
-    if option.scan && option.format == ExplainFormat::Text && leaf_li.len() > 1 {
-      for extra in &leaf_li[1..] {
-        let extra_dag = ScanExplain::from_pushdown(&extra.plan, None);
-        if extra_dag.operator_li.is_empty() {
-          continue;
-        }
-        let ops: Vec<String> = extra_dag
-          .operator_li
-          .iter()
-          .map(|op| {
-            if op.detail_li.is_empty() {
-              op.op.clone()
-            } else {
-              let detail: Vec<String> = op
-                .detail_li
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-              format!("{} {}", op.op, detail.join(" "))
-            }
-          })
-          .collect();
-        rendered.push_str(&format!("\nLeaf Scan: {}", ops.join(" -> ")));
-      }
-    }
     Ok(rendered)
   })
   .await
@@ -494,222 +442,6 @@ pub(super) fn unique_plan_parent(plan: &PlanRef<'_>, child: PlanId) -> Option<Pl
     }
   }
   found
-}
-
-/// Lightweight [`LeafBuilder`] used exclusively by `EXPLAIN (SCAN)` to query the
-/// real [`Compiler`] lowering path so `PartialAgg` pushdown matches execution 1:1.
-struct ExplainPartialLeaf<'a, B: KvStore + Clone + 'static> {
-  engine: &'a EngineCtx<B>,
-  plan: Rc<PlanIr>,
-  param_owned: &'a [OwnedDatum],
-  table_map: &'a HashMap<TableId, TableMeta>,
-  transition_table_map: Option<&'a TransitionTableMap>,
-  part_child_map: &'a HashMap<TableId, Vec<TableMeta>>,
-  pushdown_map: &'a HashMap<PlanId, PushdownPlan>,
-  txn: Rc<Mutex<SqlTxn<B>>>,
-  recorded: Vec<(PlanId, PushdownPlan)>,
-}
-
-impl<B: KvStore + Clone + 'static> ExplainPartialLeaf<'_, B> {
-  fn scan_out_ty(
-    &self,
-    plan: &PlanRef<'_>,
-    table_id: TableId,
-    col_li: Range<u32>,
-    sys_col_li: &[SystemColumn],
-  ) -> ExecResult<Vec<SqlType>> {
-    let col_ids = extract_col_ref_li(plan, col_li)?;
-    let mut out_ty: Vec<SqlType> =
-      if let Some((meta, _)) = self.transition_table_map.and_then(|map| map.get(&table_id)) {
-        col_ids
-          .iter()
-          .map(|cid| {
-            meta
-              .column(*cid)
-              .map_or(SqlType::Unknown, |col| col.pg_type)
-          })
-          .collect()
-      } else if table_id.get() <= SpiTableId::STATIC_MAX
-        && let Some(schema) = self.engine.static_schema(table_id)
-      {
-        let meta = to_pg_table_meta(schema, OrgId::new(1), DatabaseId::new(1));
-        col_ids
-          .iter()
-          .map(|cid| {
-            meta
-              .column(*cid)
-              .map_or(SqlType::Unknown, |col| col.pg_type)
-          })
-          .collect()
-      } else if let Some(meta) = self.table_map.get(&table_id) {
-        col_ids
-          .iter()
-          .map(|cid| {
-            meta
-              .column(*cid)
-              .map_or(SqlType::Unknown, |col| col.pg_type)
-          })
-          .collect()
-      } else {
-        vec![SqlType::Unknown; col_ids.len()]
-      };
-    for sys in sys_col_li {
-      out_ty.push(sys.sql_type());
-    }
-    Ok(out_ty)
-  }
-}
-
-impl<B: KvStore + Clone + 'static> LeafBuilder<B> for ExplainPartialLeaf<'_, B> {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<B>>>> {
-    let Some(node) = plan.node(id) else {
-      return Ok(None);
-    };
-    let out_ty = match node {
-      PlanNode::Scan(scan) => {
-        self.scan_out_ty(plan, scan.table_id, scan.col_li.clone(), &scan.sys_col_li)?
-      }
-      PlanNode::IndexScan(scan) => {
-        self.scan_out_ty(plan, scan.table_id, scan.col_li.clone(), &scan.sys_col_li)?
-      }
-      PlanNode::ViewScan(view) => vec![SqlType::Unknown; view.col_len as usize],
-      PlanNode::SysViewScan(scan) => {
-        if let Some(rel) = relation_by_oid(scan.view_id) {
-          let mut ty_li: Vec<SqlType> = rel.col_li.iter().map(|col| col.sql_type).collect();
-          ty_li.resize(scan.col_len as usize, SqlType::Unknown);
-          ty_li
-        } else {
-          vec![SqlType::Unknown; scan.col_len as usize]
-        }
-      }
-      PlanNode::TableFunc(func) => table_func_out_ty(plan, func),
-      _ => return Ok(None),
-    };
-    Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-      out_ty,
-      Vec::new(),
-    )))))
-  }
-
-  fn build_pk_scan_part(
-    &mut self,
-    plan: &PlanRef<'_>,
-    id: PlanId,
-  ) -> ExecResult<Option<PkScanPart<B>>> {
-    build_pk_scan_part_opt(PkScanPartReq {
-      plan,
-      id,
-      plan_owner: &self.plan,
-      txn: &self.txn,
-      param_owned: self.param_owned,
-      table_map: self.table_map,
-      transition_table_map: self.transition_table_map,
-      part_child_map: self.part_child_map,
-    })
-  }
-
-  fn sync_plan(&mut self, plan: &Rc<PlanIr>) {
-    self.plan = Rc::clone(plan);
-  }
-
-  fn build_exists_partial_agg_leaf(
-    &mut self,
-    plan: &PlanRef<'_>,
-    scan_id: PlanId,
-    spec: &ExistsPartialAggSpec,
-  ) -> ExecResult<Option<ExistsPartialAggLeaf<B>>> {
-    let partial_ctx = ExistsPartialCtx {
-      param_owned: self.param_owned,
-      table_map: self.table_map,
-      transition_table_map: self.transition_table_map,
-      part_child_map: self.part_child_map,
-      pushdown_map: self.pushdown_map,
-    };
-    let Some(planned) = plan_exists_partial_agg(&partial_ctx, plan, scan_id, spec) else {
-      return Ok(None);
-    };
-    let layout = planned.layout;
-    self.recorded.push((scan_id, planned.pushdown));
-    Ok(Some((
-      Box::new(PhysExec::Values(ValuesExec::new(
-        layout.out_ty.clone(),
-        Vec::new(),
-      ))),
-      layout,
-    )))
-  }
-}
-
-/// Runs the real [`Compiler`] `EXISTS` partial-aggregation hook for `EXPLAIN (SCAN)`
-/// so displayed `PartialAgg` leaves match execution without duplicating lowering rules.
-fn apply_exists_partial_to_explain<B: KvStore + Clone + 'static>(
-  ctx: &BridgeCtx<'_, B>,
-  inner_plan: &PlanIr,
-  reorder_report: &ReorderReport,
-  param_li: &[OwnedDatum],
-  leaf_li: &mut [LeafPushdown],
-) {
-  if matches!(
-    inner_plan.node(inner_plan.root()),
-    Some(
-      PlanNode::Insert(_)
-        | PlanNode::Update(_)
-        | PlanNode::Delete(_)
-        | PlanNode::Merge(_)
-        | PlanNode::Copy(_)
-        | PlanNode::Ddl(_)
-        | PlanNode::Explain(_)
-    )
-  ) || !inner_plan.dml_cte_li.is_empty()
-  {
-    return;
-  }
-  let mut table_map = HashMap::default();
-  for node in &inner_plan.node_li {
-    let tid = match node {
-      PlanNode::Scan(scan) => Some(scan.table_id),
-      PlanNode::IndexScan(scan) => Some(scan.table_id),
-      _ => None,
-    };
-    if let Some(tid) = tid
-      && let Ok(meta) = ctx.table_meta(tid)
-    {
-      table_map.insert(tid, meta);
-    }
-  }
-  let plan_rc = Rc::new(inner_plan.clone());
-  let plan_ref = PlanIr::as_ref(&plan_rc);
-  let (part_child_map, _) = collect_part_child_map(ctx.engine, ctx.auth, &plan_ref, &table_map);
-  let mut pushdown_map = HashMap::with_capacity(leaf_li.len());
-  for leaf in leaf_li.iter() {
-    if let Some(scan_id) = leaf.plan.scan_plan_id {
-      pushdown_map.insert(scan_id, leaf.plan.clone());
-    }
-  }
-  let leaf = Rc::new(RefCell::new(ExplainPartialLeaf {
-    engine: ctx.engine,
-    plan: Rc::clone(&plan_rc),
-    param_owned: param_li,
-    table_map: &table_map,
-    transition_table_map: ctx.transition_table_map.as_deref(),
-    part_child_map: &part_child_map,
-    pushdown_map: &pushdown_map,
-    txn: Rc::clone(&ctx.txn),
-    recorded: Vec::new(),
-  }));
-  let compiler = Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(plan_rc, Rc::clone(&leaf))
-    .with_param_li(param_li.to_vec())
-    .with_reorder_report(Rc::new(reorder_report.clone()));
-  let _ = compiler.build_root();
-  let recorded = leaf.borrow_mut().recorded.split_off(0);
-  for (scan_id, partial_pushdown) in recorded {
-    if let Some(leaf) = leaf_li
-      .iter_mut()
-      .find(|leaf| leaf.scan_plan_id == Some(scan_id))
-    {
-      leaf.plan = partial_pushdown;
-    }
-  }
 }
 
 pub(super) fn collect_expr_col(

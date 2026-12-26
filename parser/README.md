@@ -109,7 +109,7 @@ Control and diagnostics:
 
 - `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`.
 - `PREPARE`/`EXECUTE`/`DEALLOCATE`, `SET`/`SHOW`/`RESET`.
-- `EXPLAIN` with `ANALYZE`, `BUFFERS`, `VERBOSE`, `COSTS`, `SETTINGS`, `WAL`, `TIMING`, `SUMMARY`, `MEMORY`, `SERIALIZE [TEXT|BINARY]`, `TIKV`, and `FORMAT` options, as well as `DO $$ ... $$`.
+- `EXPLAIN` with `ANALYZE`, `BUFFERS`, `VERBOSE`, `COSTS`, `SETTINGS`, `WAL`, `TIMING`, `SUMMARY`, `MEMORY`, `SERIALIZE [TEXT|BINARY]`, and `FORMAT` options, as well as `DO $$ ... $$`.
 - Utility statements: `VACUUM`, `ANALYZE`/`ANALYSE`, `CALL`, `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`, `UNLISTEN`, `DISCARD`.
 
 PostgreSQL statements not individually modeled (e.g., `REINDEX`) are retained as `Stmt::Generic` with their keyword and scope after passing parenthesis-matching validation; invalid statements starting with an unknown word or a number are rejected as errors.

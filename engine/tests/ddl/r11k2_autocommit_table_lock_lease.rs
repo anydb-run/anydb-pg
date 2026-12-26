@@ -7,7 +7,7 @@ use std::{error, rc::Rc, time::Duration};
 use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, MeshLockWake, NodeLease};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::{BlockingHandle, MockRuntime, spawn_blocking};
 use hio_chan::{MRx, MTx, Rx, mpmc, mpsc};
@@ -183,7 +183,10 @@ fn spawn_worker(client: SharedMockClient, cfg: AnyDbConfig, publish_lease: bool)
             .await
             .map_err(|err| err.to_string())?;
         }
-        let auth = auth_lookup(org, db, role).identity.clone();
+        let auth = try_auth_lookup(org, db, role)
+          .expect("auth lookup requires non-zero tenant and role ids")
+          .identity
+          .clone();
         Ok(EmbedSqlSession::new(engine, auth))
       }
       .await;
@@ -241,7 +244,10 @@ async fn thread_fixture_with_lease(
   let (org, db, role) = engine
     .seed("r11k2_org", "r11k2_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, db, role).identity.clone();
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let session = EmbedSqlSession::new(engine, auth);
   let worker = spawn_worker(client.clone(), cfg, publish_lease);
   Ok(ThreadFixture {

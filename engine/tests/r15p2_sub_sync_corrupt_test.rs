@@ -10,7 +10,7 @@ use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   engine::{SubTablePhase, SubscriptionSyncState, subscription_state_key},
 };
 use anydb_pg_proto::SqlSessionSpi;
@@ -188,7 +188,8 @@ async fn setup_subscription(
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org.clone(), database.clone(), role)
+  let auth = try_auth_lookup(org.clone(), database.clone(), role)
+    .expect("auth lookup requires non-zero tenant and role ids")
     .identity
     .clone();
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);

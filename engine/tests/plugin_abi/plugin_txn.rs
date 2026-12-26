@@ -24,7 +24,7 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_abi::PgAbiHost;
 use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, QueryOutcome};
 #[cfg(feature = "builtin_all")]
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::PgResult;
 #[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
 use anydb_plugin_core::PluginSet;
@@ -171,7 +171,8 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
 
       let org_id = anydb_base::OrgId::new(org.tenant_id);
       let db1_id = db1_meta.db_id;
-      let auth1 = auth_lookup(org.clone(), db1_meta.clone(), role.clone())
+      let auth1 = try_auth_lookup(org.clone(), db1_meta.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
         .identity
         .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth1);
@@ -192,7 +193,10 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
         )
         .await?
         .ok_or("created database missing from the catalog")?;
-      let auth2 = auth_lookup(org, db2_meta, role).identity.clone();
+      let auth2 = try_auth_lookup(org, db2_meta, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_a), auth2);
 
       exec(&mut sess_b, "CREATE EXTENSION hstore").await?;
@@ -268,11 +272,15 @@ fn interleaved_org_extension_lifecycle_leaks_nothing() -> TestResult {
         .await?;
       let mut sess_a = EmbedSqlSession::new(
         Rc::clone(&node),
-        auth_lookup(org_a.clone(), db_a.clone(), role_a).identity,
+        try_auth_lookup(org_a.clone(), db_a.clone(), role_a)
+          .expect("auth lookup requires non-zero tenant and role ids")
+          .identity,
       );
       let mut sess_b = EmbedSqlSession::new(
         Rc::clone(&node),
-        auth_lookup(org_b.clone(), db_b.clone(), role_b).identity,
+        try_auth_lookup(org_b.clone(), db_b.clone(), role_b)
+          .expect("auth lookup requires non-zero tenant and role ids")
+          .identity,
       );
       let tid_a = anydb_spi_type::TenantId::new(org_a.tenant_id).ok_or("zero tenant")?;
       let tid_b = anydb_spi_type::TenantId::new(org_b.tenant_id).ok_or("zero tenant")?;
@@ -351,7 +359,7 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+      let auth = try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity;
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       let create = format!(

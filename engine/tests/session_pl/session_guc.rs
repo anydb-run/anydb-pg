@@ -3,7 +3,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::try_auth_lookup};
 use hio::MockRuntime;
 use simple::exec;
 use stack::on_test_stack;
@@ -30,7 +30,10 @@ fn custom_gucs_are_session_scoped_and_local_changes_roll_back() -> TestResult {
       let (org, db, role) = engine
         .seed("guc_t", "guc_db", "guc_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org, db, role).identity.clone();
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut a = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
       let mut b = EmbedSqlSession::new(engine, auth);
 

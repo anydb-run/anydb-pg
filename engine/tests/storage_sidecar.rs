@@ -14,7 +14,7 @@ use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::index_prefix;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup, engine::DEFAULT_SCHEMA_ID,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
@@ -222,7 +222,9 @@ fn shared_sidecar_row_tracks_db_delta_and_closes_on_delete() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let mut auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     auth.principal_id = PrincipalId::new(101).expect("principal");
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [
@@ -301,7 +303,9 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    let mut auth_a = auth_lookup(org.clone(), db.clone(), role).identity;
+    let mut auth_a = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     auth_a.principal_id = PrincipalId::new(101).expect("principal");
     let mut auth_b = auth_a.clone();
     auth_b.principal_id = PrincipalId::new(102).expect("principal");
@@ -377,7 +381,9 @@ fn gin_backfill_and_rebuild_balance_to_zero_on_drop() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let mut auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     auth.principal_id = PrincipalId::new(101).expect("principal");
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [
@@ -422,7 +428,9 @@ fn gin_matview_refresh_balances_to_zero_on_drop() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let mut auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     auth.principal_id = PrincipalId::new(101).expect("principal");
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [
@@ -483,7 +491,9 @@ fn hnsw_mutations_balance_to_zero_on_drop() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    let mut auth_a = auth_lookup(org.clone(), db.clone(), role).identity;
+    let mut auth_a = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     auth_a.principal_id = anydb_spi_type::PrincipalId::new(101).expect("principal");
     let mut auth_b = auth_a.clone();
     auth_b.principal_id = anydb_spi_type::PrincipalId::new(102).expect("principal");
@@ -541,7 +551,9 @@ fn hnsw_backfill_rebuild_and_matview_refresh_balance_to_zero() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let mut auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     auth.principal_id = anydb_spi_type::PrincipalId::new(101).expect("principal");
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [
@@ -603,7 +615,9 @@ fn hnsw_graph_rows_close_data_byte_across_dml_truncate_and_drop() -> TestResult 
       )
       .await
       .map_err(|err| err.to_string())?;
-    let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let mut auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     auth.principal_id = anydb_spi_type::PrincipalId::new(101).expect("principal");
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [

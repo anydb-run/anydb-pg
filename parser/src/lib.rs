@@ -14,14 +14,7 @@
 //! and `:name` named parameters are accepted beside PostgreSQL `$n`.
 
 mod ast;
-mod comment;
-mod error;
-mod keyword;
-mod keyword_table;
-mod lexer;
 mod parser;
-mod span;
-mod token;
 
 pub use ast::{
   AstArena, ExprAstId, Ident, NamedArg, Node, NodeId, NodeList, Parsed, ParsedType, StmtId,
@@ -60,13 +53,12 @@ pub use ast::{
     VacuumStmt,
   },
 };
-pub use comment::strip_sql_comments;
-pub use error::{Error, ErrorKind, Result};
-pub use keyword::{KeywordCategory, KeywordInfo, lookup, word};
-pub use lexer::Lexer;
 pub use parser::{
   DEFAULT_MAX_DEPTH, ParseOpt, parse, parse_expression, parse_expression_with,
   parse_qualified_name, parse_type, parse_type_with, parse_with,
 };
-pub use span::Span;
-pub use token::{NumKind, StrKind, Tag, Token, TokenKind};
+pub use pg_sql_lex::{
+  Error, ErrorKind, KeywordCategory, KeywordInfo, Lexer, NumKind, Result, Span, StrKind, Tag,
+  Token, TokenKind, lookup, strip_sql_comments, word,
+};
+use pg_sql_lex::{error, keyword, lexer, span, token};

@@ -5,7 +5,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -38,7 +38,9 @@ fn database_retire_batches_tables_and_removes_catalog_row() -> TestResult {
     let db_id = database.db_id;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, database, role).identity,
+      try_auth_lookup(org, database, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     for idx in 0..10_u32 {
       exec_sql(

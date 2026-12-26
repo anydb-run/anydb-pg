@@ -5,7 +5,7 @@ use core::str::from_utf8;
 use std::{error::Error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -47,7 +47,7 @@ fn pg2_06_single_parse_on_plpgsql_select_call_and_do() -> TestResult {
     let (org, db, role) = engine
       .seed("pg2_06_org", "pg2_06_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut sess = EmbedSqlSession::new(engine, auth);
 
     exec_sql(
@@ -118,7 +118,7 @@ fn pg2_06_language_sql_1000_calls_bind_once_and_invalidate_on_epoch() -> TestRes
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut sess = EmbedSqlSession::new(engine, auth);
 
     exec_sql(

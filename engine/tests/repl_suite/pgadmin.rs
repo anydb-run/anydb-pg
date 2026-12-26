@@ -9,7 +9,7 @@ fn pgadmin_catalog_surfaces_publication_subscription_and_trigger() -> TestResult
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
+    let auth = try_auth_lookup(org.clone(), database.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     for sql in [

@@ -6,7 +6,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -74,7 +74,7 @@ fn point_get_explain_unique_index_for_update_update_and_numeric_cache() -> TestR
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let identity = auth_lookup(org, database, role).identity;
+    let identity = try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity);
 
     for stmt in [

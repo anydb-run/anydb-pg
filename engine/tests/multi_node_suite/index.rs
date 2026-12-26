@@ -15,7 +15,10 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
         .seed("vec_t", "vec_db", "vec_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let auth = try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
 

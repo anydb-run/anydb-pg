@@ -15,7 +15,7 @@ use std::{
 
 use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{BindReq, CopyOutStep, ExecOutput, FormatCode, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -315,7 +315,10 @@ async fn new_engine_session_with(
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok((Rc::clone(&engine), EmbedSqlSession::new(engine, auth)))
 }
 

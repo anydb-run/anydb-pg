@@ -235,7 +235,7 @@ fn standby_status_persists_the_slot_and_safe_point() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   let cfg = config();
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = SlotState::try_new("slot_a", "pgoutput", 0).expect("valid slot state");
   slot
     .acknowledge(LsnTsoCodec::commit_lsn(200))
     .expect("confirmed");
@@ -391,7 +391,7 @@ fn restarted_stream_new_epoch_rejects_late_feedback() {
   let mut old_cfg = config();
   old_cfg.owner_id = 11;
   old_cfg.lease_ttl_ms = 1_000;
-  let mut old_slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut old_slot = SlotState::try_new("slot_a", "pgoutput", 0).expect("valid slot state");
   old_slot
     .acquire(old_cfg.owner_id, 100, old_cfg.lease_ttl_ms)
     .expect("acquire");

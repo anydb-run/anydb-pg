@@ -5,8 +5,10 @@
 //! context, the GIN host and the parent/child descriptor fan-out.
 
 use anydb_base::{DatabaseId, RawUsageDelta, cold_pin};
+use anydb_cdc::SafePointRegistration;
 use anydb_ddl::{DdlExecutor, LocalWatermarkSource, SafePointReq};
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::KeyspaceSlot;
 
 use super::{
   alter_col::flush_alter_table_ext,
@@ -437,6 +439,23 @@ async fn build_one<B: KvStore + Clone + 'static, W: LocalWatermarkSource>(
     is_gin,
   } = req;
   let safe_point = engine.runtime.safe_point.as_ref();
+  let guard_ts = engine.store.tso.tso().await.map_err(store_diag)?;
+  let guard_reg = SafePointRegistration::new(
+    &engine.store.keyspace,
+    KeyspaceSlot::Sys,
+    index.index_id.get(),
+    guard_ts,
+  );
+  safe_point
+    .set_kv_barrier(
+      &engine.kv_backend(),
+      (guard_reg.keyspace_id(), guard_reg.service_id()),
+      guard_ts,
+      600,
+      call.budget,
+    )
+    .await
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let usage_log = Rc::new(RefCell::new(Vec::new()));
   let build = if is_gin {
     let alloc = gin_alloc.ok_or_else(|| {
@@ -491,6 +510,20 @@ async fn build_one<B: KvStore + Clone + 'static, W: LocalWatermarkSource>(
     })
     .await
   };
+  if let Err(rel_err) = safe_point
+    .delete_kv_barrier(
+      &engine.kv_backend(),
+      guard_reg.keyspace_id(),
+      guard_reg.service_id(),
+      TimeoutBudget::empty(),
+    )
+    .await
+  {
+    log::warn!(
+      "failed to release index backfill KV barrier {}: {rel_err}",
+      guard_reg.service_id()
+    );
+  }
   let usage_li = usage_log.borrow_mut().split_off(0);
   let report = match build {
     Ok(mut report) => {

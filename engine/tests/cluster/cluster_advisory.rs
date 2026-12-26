@@ -9,7 +9,7 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_net::{PID_NODE_MASK, pid_node_id};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   cdc_feed::BackgroundCdcFeed,
   cluster::{EmbedCancelListener, EmbedNotifyListener},
 };
@@ -72,7 +72,9 @@ fn multi_call_advisory_expression_holds_every_key() -> TestResult {
       let (org, db, role) = engine
         .seed("multi_t", "multi_db", "multi_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut sess = session_for(&engine, auth);
 
       exec(&mut sess, "SELECT pg_advisory_lock(1), pg_advisory_lock(2)").await?;
@@ -100,7 +102,9 @@ fn big_and_pair_key_spaces_do_not_collide_end_to_end() -> TestResult {
       let (org, db, role) = engine
         .seed("space_t", "space_db", "space_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut holder = session_for(&engine, auth.clone());
       let mut probe = session_for(&engine, auth);
 
@@ -160,7 +164,9 @@ fn xact_lock_survives_until_commit_is_durable() -> TestResult {
       let (org, db, role) = engine
         .seed("xact_t", "xact_db", "xact_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut writer = session_for(&engine, auth.clone());
       let mut waiter = session_for(&engine, auth);
 
@@ -208,7 +214,9 @@ fn xact_lock_is_released_after_rollback() -> TestResult {
       let (org, db, role) = engine
         .seed("rb_t", "rb_db", "rb_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut writer = session_for(&engine, auth.clone());
       let mut waiter = session_for(&engine, auth);
 
@@ -258,7 +266,9 @@ fn blocking_advisory_lock_waits_for_a_remote_node() -> TestResult {
         .seed("block_t", "block_db", "block_u", TimeoutCeiling::default())
         .await?;
 
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut holder = session_for(&node_a, auth.clone());
       let mut waiter = session_for(&node_b, auth);
 
@@ -299,7 +309,9 @@ fn disconnecting_a_session_releases_its_advisory_locks() -> TestResult {
       let (org, db, role) = engine
         .seed("drop_t", "drop_db", "drop_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut holder = session_for(&engine, auth.clone());
       exec(&mut holder, "SELECT pg_advisory_lock(21)").await?;
       drop(holder);
@@ -334,9 +346,15 @@ fn notify_isolated_between_org_and_database() -> TestResult {
       let db_a2 = engine
         .ensure_database(OrgId::new(org_a.tenant_id), "iso_da2", role_a.role_id)
         .await?;
-      let auth_a = auth_lookup(org_a.clone(), db_a, role_a.clone()).identity;
-      let auth_a2 = auth_lookup(org_a, db_a2, role_a).identity;
-      let auth_b = auth_lookup(org_b, db_b, role_b).identity;
+      let auth_a = try_auth_lookup(org_a.clone(), db_a, role_a.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
+      let auth_a2 = try_auth_lookup(org_a, db_a2, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
+      let auth_b = try_auth_lookup(org_b, db_b, role_b)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut listener_a = session_for(&engine, auth_a.clone());
       let mut listener_a2 = session_for(&engine, auth_a2);
       let mut listener_b = session_for(&engine, auth_b);
@@ -367,7 +385,9 @@ fn disconnected_sender_still_suppresses_local_echo() -> TestResult {
       let (org, db, role) = engine
         .seed("echo_t", "echo_db", "echo_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut listener_sess = session_for(&engine, auth.clone());
       exec(&mut listener_sess, "LISTEN echo_chan").await?;
       let mut listener =
@@ -411,7 +431,9 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
 
       let _tid = OrgId::new(org.tenant_id);
       let _did = db.db_id;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut sess = session_for(&node_b, auth);
       sess.set_backend_pid(4242);
 
@@ -472,7 +494,9 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
 
       let _tid = OrgId::new(org.tenant_id);
       let _did = db.db_id;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut sess = session_for(&node_b, auth);
       sess.set_backend_pid(4343);
 
@@ -541,7 +565,9 @@ fn extended_query_runs_the_cluster_hooks_and_restores_idle() -> TestResult {
       role.bypass_rls = true;
       let tid = OrgId::new(org.tenant_id);
       let did = db.db_id;
-      let mut auth = auth_lookup(org, db, role).identity;
+      let mut auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       auth.is_superuser = true;
       let mut sess = session_for(&engine, auth);
       sess.set_backend_pid(9101);
@@ -663,7 +689,9 @@ fn pre_aborted_extended_portal_trips_query_canceled() -> TestResult {
       let (org, db, role) = engine
         .seed("pre_t", "pre_db", "pre_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut sess = session_for(&engine, auth);
       sess.set_backend_pid(9202);
       let budget = TimeoutBudget::empty();

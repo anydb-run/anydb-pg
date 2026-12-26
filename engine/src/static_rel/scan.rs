@@ -1,12 +1,6 @@
 //! Streaming `KvRelEngine` scanner for native `anydb.*` static control-plane tables.
 
-use core::{
-  future::{Future, poll_fn},
-  mem::take,
-  ops::Range,
-  pin::Pin,
-  task::{Context, Poll},
-};
+use core::{mem::take, ops::Range};
 
 use anydb_base::{ColId, OwnedDatum, TableId};
 use anydb_exec::{
@@ -32,7 +26,10 @@ use super::{
   CRON_JOB_VIEW_ID, CRON_RUN_DETAILS_VIEW_ID, check_static_table_access, is_root_admin,
   spi_to_base_datum,
 };
-use crate::{engine::EmbedCatalog, sql::exec_bridge::BridgeCtx};
+use crate::{
+  engine::EmbedCatalog,
+  sql::{exec_bridge::BridgeCtx, util::join_wave},
+};
 
 type DecodedStaticRow = Vec<(ColId, OwnedDatum)>;
 
@@ -365,40 +362,6 @@ fn push_shard_eq_hint(
 
 const SUBTREE_SCAN_WAVE: usize = 32;
 
-async fn join_scan_wave<F, T>(fut_li: Vec<F>) -> PgResult<Vec<T>>
-where
-  F: Future<Output = PgResult<T>>,
-{
-  type PendingWave<F> = Vec<(usize, Pin<Box<F>>)>;
-  let len = fut_li.len();
-  let mut pending_li: PendingWave<F> = fut_li
-    .into_iter()
-    .enumerate()
-    .map(|(idx, fut)| (idx, Box::pin(fut)))
-    .collect();
-  let mut out: Vec<Option<T>> = (0..len).map(|_| None).collect();
-  poll_fn(|cx: &mut Context<'_>| {
-    let mut idx = 0usize;
-    while idx < pending_li.len() {
-      let (slot_idx, fut) = &mut pending_li[idx];
-      match fut.as_mut().poll(cx) {
-        Poll::Ready(Ok(val)) => {
-          out[*slot_idx] = Some(val);
-          pending_li.swap_remove(idx);
-        }
-        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-        Poll::Pending => idx += 1,
-      }
-    }
-    if pending_li.is_empty() {
-      Poll::Ready(Ok(take(&mut out).into_iter().flatten().collect()))
-    } else {
-      Poll::Pending
-    }
-  })
-  .await
-}
-
 /// Discovers all tenant shard IDs reachable from `root_tenant_id` via `tenant_child`.
 async fn collect_subtree_tenant_shards<B: KvStore + Clone>(
   rel: &KvRelEngine<B>,
@@ -474,7 +437,7 @@ async fn collect_subtree_tenant_shards<B: KvStore + Clone>(
                 })?;
                 let Some(child_tid) = TenantId::new(child.child_id) else {
                   return Err(pg_error(
-                    "22023",
+                    SQLSTATE_INTERNAL_ERROR,
                     "corrupt tenant child row: zero child tenant id",
                   ));
                 };
@@ -493,7 +456,7 @@ async fn collect_subtree_tenant_shards<B: KvStore + Clone>(
           Ok(children)
         });
       }
-      for child_li in join_scan_wave(fut_li).await? {
+      for child_li in join_wave(fut_li).await? {
         for cid in child_li {
           if visited.insert(cid) {
             frontier.push(cid);

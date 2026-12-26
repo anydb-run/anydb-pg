@@ -11,7 +11,7 @@ use std::rc::Rc;
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{FkAction, FkMatch, ForeignKeyMeta, TableExt};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_plan::ForeignKey;
 use hio::MockRuntime;
 use statement::{cell_str as query_one, exec_all};
@@ -56,10 +56,10 @@ fn put_opt_str(w: &mut Vec<u8>, text: Option<&str>) {
   }
 }
 
-/// Rebuilds the pre-action table extension bytes rejected by the canonical codec.
+/// Rebuilds a legacy pre-icode table extension blob rejected by the canonical codec.
 fn legacy_reloption(fk: &ForeignKey) -> Vec<u8> {
   let mut w = Vec::new();
-  w.extend_from_slice(b"ADTE");
+  w.extend_from_slice(&[0x41, 0x44, 0x54, 0x45]);
   w.push(1);
   w.push(0);
   put_len(&mut w, 1);
@@ -93,7 +93,9 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
       )
       .await
       .map_err(|err| format!("seed: {err:?}"))?;
-    let identity = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+    let identity = try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity);
 
     exec_all(
@@ -197,7 +199,9 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
       .map_err(|err| format!("canonical reload: {err:?}"))?;
     let mut canonical_session = EmbedSqlSession::new(
       Rc::clone(&canonical),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let rendered = query_one(
       &mut canonical_session,
@@ -240,8 +244,8 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
       Err(err) => format!("{err:?}"),
     };
     assert!(
-      reload_err.contains("invalid foreign-key record marker"),
-      "legacy rejection must report the foreign-key format error, got {reload_err}"
+      reload_err.contains("corrupt table extension payload"),
+      "legacy rejection must report the table extension format error, got {reload_err}"
     );
     Ok::<(), String>(())
   })?;

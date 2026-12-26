@@ -7,9 +7,9 @@ use anydb_fts::{
   key::GinConfig,
   store::{GinDocKey, GinWriteKey, KvGinStore},
 };
-use anydb_fts_core::{TsVector, parse_or_tokenize_vector};
 use anydb_index::NodeWrite;
 use anydb_spi_kv::KvStore;
+use fts_kernel::{TsVector, parse_or_tokenize_vector};
 
 use super::super::prelude::*;
 use crate::{

@@ -7,15 +7,16 @@ use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{ColId, DatabaseId, OrgId, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_fts::store::KvGinStore;
-use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
+  AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
+  auth::try_auth_lookup,
 };
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
 use anydb_spi_tenant::SessionIdentity;
+use fts_kernel::TsQuery;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -98,7 +99,8 @@ async fn setup() -> Result<Fixture, Box<dyn error::Error>> {
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org.clone(), database.clone(), role)
+  let auth = try_auth_lookup(org.clone(), database.clone(), role)
+    .expect("auth lookup requires non-zero tenant and role ids")
     .identity
     .clone();
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());

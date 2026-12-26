@@ -5,7 +5,8 @@ use std::str::FromStr;
 use anydb_base::SqlType;
 use anydb_pg_proto::{
   BeMessage, COLUMN_FLAG_PART_OF_KEY, DynamicOidMap, FeStartupPacket, OldTuple, PgLsn,
-  PgOutputColumn, PgOutputMsg, PgOutputVersion, ProtoError, ReplMsg, Result, TupleData, TupleValue,
+  PgOutputColumn, PgOutputError, PgOutputMsg, PgOutputVersion, ProtoError, ReplMsg, Result,
+  TupleData, TupleValue,
 };
 
 /// Re-encodes a parsed replication frame and checks it against the original.
@@ -157,21 +158,21 @@ fn pgoutput_v1_round_trip() -> Result<()> {
     flag: 1,
     lsn: 42,
     prefix: "anydb",
-    content: Some(b"payload"),
+    content: b"payload",
   };
   let raw = pg_round_trip(version, &message)?;
   assert_eq!(raw[0], b'M');
 
-  // An absent logical message body is encoded with a zero length; PostgreSQL
+  // An empty logical message body is encoded with a zero length; PostgreSQL
   // never writes a negative payload length here.
-  let null_message = PgOutputMsg::Message {
+  let empty_message = PgOutputMsg::Message {
     stream_xid: None,
     flag: 0,
     lsn: 43,
     prefix: "anydb",
-    content: None,
+    content: b"",
   };
-  pg_round_trip(version, &null_message)?;
+  pg_round_trip(version, &empty_message)?;
 
   let relation = relation_msg();
   let raw = pg_round_trip(version, &relation)?;
@@ -278,7 +279,7 @@ fn pgoutput_v2_streaming_round_trip() -> Result<()> {
     flag: 1,
     lsn: 44,
     prefix: "anydb",
-    content: Some(b"streamed"),
+    content: b"streamed",
   };
   let msg_raw = pg_round_trip_mode(version, true, &streamed_message)?;
   assert_eq!(&msg_raw[1..5], &9_u32.to_be_bytes());
@@ -346,7 +347,7 @@ fn pgoutput_v2_streaming_round_trip() -> Result<()> {
   // A version 1 stream must reject a streaming message.
   assert!(matches!(
     PgOutputMsg::parse(PgOutputVersion::V1, &v2_raw),
-    Err(ProtoError::BadValue("pgoutput protocol version"))
+    Err(PgOutputError::BadValue("pgoutput protocol version"))
   ));
   Ok(())
 }
@@ -422,7 +423,7 @@ fn pgoutput_v3_two_phase_round_trip() -> Result<()> {
   prepare.encode(version, &mut raw)?;
   assert!(matches!(
     PgOutputMsg::parse(PgOutputVersion::V2, &raw),
-    Err(ProtoError::BadValue("pgoutput protocol version"))
+    Err(PgOutputError::BadValue("pgoutput protocol version"))
   ));
   Ok(())
 }
@@ -480,11 +481,11 @@ fn pg_lsn_display_and_parse() -> Result<()> {
   assert_eq!(PgLsn::from_str("0/0")?, PgLsn::new(0));
   assert!(matches!(
     PgLsn::from_str("1A2B3C4D"),
-    Err(ProtoError::BadValue("pg lsn"))
+    Err(PgOutputError::BadValue("pg lsn"))
   ));
   assert!(matches!(
     PgLsn::from_str("100000000/1"),
-    Err(ProtoError::BadValue("pg lsn"))
+    Err(PgOutputError::BadValue("pg lsn"))
   ));
   Ok(())
 }
@@ -608,5 +609,27 @@ fn pgoutput_truncated_frames_report_errors() -> Result<()> {
       "truncated at {cut} bytes must fail"
     );
   }
+  Ok(())
+}
+
+#[test]
+fn ar101_04_truncate_over_field_limit_and_negative_message_len() -> Result<()> {
+  let rel_id_li: Vec<u32> = (10_000..12_000).collect();
+  let truncate = PgOutputMsg::Truncate {
+    stream_xid: None,
+    opt: 0x03,
+    rel_id_li,
+  };
+  let wire = pg_round_trip(PgOutputVersion::V1, &truncate)?;
+  assert_eq!(PgOutputMsg::parse(PgOutputVersion::V1, &wire)?, truncate);
+
+  let mut bad_wire = vec![b'M', 0];
+  bad_wire.extend_from_slice(&1_u64.to_be_bytes());
+  bad_wire.extend_from_slice(b"p\0");
+  bad_wire.extend_from_slice(&(-1_i32).to_be_bytes());
+  assert!(matches!(
+    PgOutputMsg::parse(PgOutputVersion::V1, &bad_wire),
+    Err(PgOutputError::BadNumber("logical message length", -1))
+  ));
   Ok(())
 }

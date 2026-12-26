@@ -6,7 +6,7 @@ use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId, TimeoutBudget, Ti
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey};
 use anydb_pg_engine::{
-  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, Error, WorkerReq, auth::auth_lookup,
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, Error, WorkerReq, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_spi_tenant::CapMask;
@@ -358,7 +358,8 @@ fn cross_core_sys_meta_embed_reloads_on_invalidation() -> TestResult {
     let (org, database, role) = engine_a
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role.clone())
+    let auth = try_auth_lookup(org.clone(), database.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
       .identity
       .clone();
     let abort = AbortSource::new();

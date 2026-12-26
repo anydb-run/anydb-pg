@@ -3,7 +3,7 @@
 use std::{error::Error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use hio::MockRuntime;
 
 #[path = "support/pl_sql.rs"]
@@ -20,7 +20,9 @@ fn hnsw_usage_delta_tracks_sql_vector_dml_and_index_bytes() -> Result<(), Box<dy
     let (org, db, role) = engine
       .seed("vec_org", "vec_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let org_id = anydb_base::OrgId::new(org.tenant_id);
     let db_id = db.db_id;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);

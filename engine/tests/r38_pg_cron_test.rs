@@ -11,7 +11,7 @@ use std::{
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, QueryOutcome,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   sql::cron::{StoredCronRun, record_cron_run},
 };
 use anydb_pg_err::{SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED};
@@ -56,11 +56,17 @@ fn pg_cron_schedule_unschedule_views_and_tenant_isolation() -> TestResult {
 
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_a, db_a, role_a).identity.clone(),
+      try_auth_lookup(org_a, db_a, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone(),
     );
     let mut sess_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_b, db_b, role_b).identity.clone(),
+      try_auth_lookup(org_b, db_b, role_b)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone(),
     );
 
     // Invalid cron expression is rejected.
@@ -189,7 +195,10 @@ fn rel_cron_store_over_1024_jobs_list_and_unschedule_parity() -> TestResult {
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, db, role).identity.clone(),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone(),
     );
 
     // Schedule 1050 unnamed jobs (>1024) plus a named tail job so RelCronStore::list_job
@@ -248,7 +257,10 @@ fn pg_cron_record_run_respects_budget_and_state_machine() -> TestResult {
     let org_id = org.tenant_id;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, db, role).identity.clone(),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone(),
     );
     let sched = exec(
       &mut sess,

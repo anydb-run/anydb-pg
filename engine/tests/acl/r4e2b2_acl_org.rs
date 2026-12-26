@@ -4,7 +4,9 @@ use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, EmbedSqlSession, PgOrgAuth, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, PgOrgAuth, auth::try_auth_lookup,
+};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_tenant::CapMask;
 use anydb_spi_type::{EngineId, PrincipalId, TenantId};
@@ -46,7 +48,9 @@ fn drop_org_removes_databases_and_metadata() -> TestResult {
       .await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(admin_org, admin_db, admin_role).identity,
+      try_auth_lookup(admin_org, admin_db, admin_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     session
       .execute_simple(
@@ -157,7 +161,9 @@ fn r4e1b_handoff_no_force_rls_fallback() -> TestResult {
       .await?;
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), super_role).identity,
+      try_auth_lookup(org.clone(), db.clone(), super_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     run_ok(
       &mut admin,
@@ -167,7 +173,9 @@ fn r4e1b_handoff_no_force_rls_fallback() -> TestResult {
     .await?;
     let mut owner = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, db, owner_role).identity,
+      try_auth_lookup(org, db, owner_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     run_ok(
       &mut owner,
@@ -212,7 +220,9 @@ fn r4e1b_handoff_alter_type_anchor_direction_and_rename_value() -> TestResult {
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, db, super_role).identity,
+      try_auth_lookup(org, db, super_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     run_ok(
       &mut sess,

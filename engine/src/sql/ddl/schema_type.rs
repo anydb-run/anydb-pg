@@ -717,10 +717,7 @@ pub(super) async fn drop_schema<B: KvStore + Clone + 'static>(
     };
     drop_extension_scope(plugin, None, &ext_name, false).await?;
   }
-  let scope = engine.plugin_scope(
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-  );
+  let scope = engine.plugin_scope_for_tenant(auth.tenant_id, DatabaseId::new(auth.db_id.get()));
   for (func_name, _) in c_func_li {
     if !engine.plugin.host.other_db_c_func_reference(
       OrgId::new(auth.tenant_id.get()),

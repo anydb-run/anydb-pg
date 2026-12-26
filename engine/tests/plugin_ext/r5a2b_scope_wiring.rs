@@ -19,7 +19,9 @@ use anydb_cdc::InvalidationKey;
 use anydb_pg_abi::{PgAbiHost, fn_oid_cnt, guc_scope_cnt};
 #[cfg(feature = "pg_abi")]
 use anydb_pg_engine::RuntimeInvalidation;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, PgOrgAuth, QueryOutcome, auth::try_auth_lookup,
+};
 #[cfg(feature = "pg_abi")]
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin::uuid_v1_scope_cnt;
@@ -78,11 +80,15 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
 
     let mut admin_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_a.clone(), db_a_admin, role_a).identity,
+      try_auth_lookup(org_a.clone(), db_a_admin, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut admin_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_b.clone(), db_b_admin, role_b).identity,
+      try_auth_lookup(org_b.clone(), db_b_admin, role_b)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     exec(&mut admin_a, "CREATE DATABASE shared_app").await?;
@@ -104,8 +110,8 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
     exec(&mut sess_a, "CREATE EXTENSION \"uuid-ossp\"").await?;
     exec(&mut sess_b, "CREATE EXTENSION \"uuid-ossp\"").await?;
 
-    let scope_a_gen0 = engine.plugin_scope(oid_a, db_a_id);
-    let scope_b_gen0 = engine.plugin_scope(oid_b, db_b_id);
+    let scope_a_gen0 = engine.plugin_scope_for_tenant(tid_a, db_a_id);
+    let scope_b_gen0 = engine.plugin_scope_for_tenant(tid_b, db_b_id);
     assert_eq!(
       scope_a_gen0,
       PluginScope::new(tid_a, AnydbSpiTypeDatabaseId::new(db_a_id.get()))
@@ -159,7 +165,7 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
     let db_a2_id = AnydbBaseDatabaseId::new(id_a2.db_id.get());
     let mut sess_a2 = EmbedSqlSession::new(Rc::clone(&engine), id_a2);
     exec(&mut sess_a2, "CREATE EXTENSION \"uuid-ossp\"").await?;
-    let scope_a_rebuilt = engine.plugin_scope(oid_a, db_a2_id);
+    let scope_a_rebuilt = engine.plugin_scope_for_tenant(tid_a, db_a2_id);
     assert_ne!(scope_a_rebuilt, scope_a_gen0);
     assert!(!engine.plugin_reg().borrow().has_scope(scope_a_gen0));
     assert!(engine.plugin_reg().borrow().has_scope(scope_a_rebuilt));
@@ -242,11 +248,15 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
 
     let mut admin_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_a.clone(), db_a_admin, role_a).identity,
+      try_auth_lookup(org_a.clone(), db_a_admin, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut admin_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_b.clone(), db_b_admin, role_b).identity,
+      try_auth_lookup(org_b.clone(), db_b_admin, role_b)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     exec(&mut admin_a, "CREATE DATABASE app_db").await?;
@@ -392,7 +402,7 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
     let id_a_rebuilt = login(&auth, "r5a2b_c_ta", "admin_a", "app_db").await?;
     assert_ne!(id_a_rebuilt.db_id.get(), db_a_id.get());
     assert_eq!(
-      engine.plugin_scope(oid_a, DatabaseId::new(id_a_rebuilt.db_id.get())),
+      engine.plugin_scope_for_tenant(tid_a, DatabaseId::new(id_a_rebuilt.db_id.get())),
       PluginScope::new(tid_a, id_a_rebuilt.db_id)
     );
     assert!(

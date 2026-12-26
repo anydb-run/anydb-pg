@@ -452,7 +452,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
   use std::rc::Rc;
 
   use anydb_base::{Oid, SqlType, TimeoutBudget, TimeoutCeiling};
-  use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+  use anydb_pg_engine::{EmbedSqlSession, auth::try_auth_lookup};
   use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
   use hio_sync::AbortSource;
 
@@ -493,7 +493,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     // Extra whitespace in CREATE OR REPLACE, `'plpgsql'` literal inside SQL body,

@@ -92,7 +92,7 @@ fn target_table_id(node: &PlanNode) -> Option<anydb_base::TableId> {
 
 enum StaticTxnSlot<'a, B: KvStore> {
   Shared(hio_sync::MutexGuard<'a, Option<KvRelTxn<B>>>),
-  Local(Option<KvRelTxn<B>>),
+  Local(Box<Option<KvRelTxn<B>>>),
 }
 
 impl<'a, B: KvStore + Clone + 'static> StaticTxnSlot<'a, B> {
@@ -130,13 +130,13 @@ impl<'a, B: KvStore + Clone + 'static> StaticTxnSlot<'a, B> {
       )
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    Ok(Self::Local(Some(txn)))
+    Ok(Self::Local(Box::new(Some(txn))))
   }
 
   fn get_mut(&mut self) -> PgResult<&mut KvRelTxn<B>> {
     let opt = match self {
       Self::Shared(guard) => guard.as_mut(),
-      Self::Local(local) => local.as_mut(),
+      Self::Local(local) => local.as_mut().as_mut(),
     };
     opt.ok_or_else(|| pg_error(SQLSTATE_INTERNAL_ERROR, "missing active static rel txn"))
   }
@@ -144,20 +144,22 @@ impl<'a, B: KvStore + Clone + 'static> StaticTxnSlot<'a, B> {
   async fn finish<T>(self, res: PgResult<T>) -> PgResult<T> {
     match self {
       Self::Shared(_) => res,
-      Self::Local(Some(txn)) => match res {
-        Ok(val) => {
-          txn
-            .commit()
-            .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          Ok(val)
-        }
-        Err(err) => {
-          let _ = txn.rollback().await;
-          Err(err)
-        }
+      Self::Local(local) => match *local {
+        Some(txn) => match res {
+          Ok(val) => {
+            txn
+              .commit()
+              .await
+              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+            Ok(val)
+          }
+          Err(err) => {
+            let _ = txn.rollback().await;
+            Err(err)
+          }
+        },
+        None => res,
       },
-      Self::Local(None) => res,
     }
   }
 }

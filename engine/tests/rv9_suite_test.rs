@@ -12,7 +12,7 @@ use anydb_base::{OrgId, RawUsageDelta, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   AnyDbConfig, CreateRoleSpec, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
-  PgModule, PgOrgAuth, auth::auth_lookup,
+  PgModule, PgOrgAuth, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
@@ -106,7 +106,9 @@ fn rv9_01_cached_sysview_invalidates_on_ddl_acl_routine_and_keeps_live_activity(
     let (org, db, alice) = engine
       .seed("rv9_org", "rv9_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), alice).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), alice)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     exec_ok(
@@ -177,7 +179,9 @@ fn rv9_01_cached_sysview_invalidates_on_ddl_acl_routine_and_keeps_live_activity(
     assert_eq!(proc_rows, vec![vec![Some(String::from("rv9_add"))]]);
 
     // Live activity reflects a peer session without waiting for catalog epoch changes.
-    let reader_auth = auth_lookup(org, db, reader).identity;
+    let reader_auth = try_auth_lookup(org, db, reader)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut reader_sess = EmbedSqlSession::new(Rc::clone(&engine), reader_auth);
     let _ = exec_ok(&mut reader_sess, "SELECT 1").await?;
     let act_rows = exec_ok(&mut sess, "SELECT count(*) FROM pg_stat_activity").await?;
@@ -203,7 +207,9 @@ fn rv9_02_billing_rollup_scans_skip_fold_and_reject_corrupt_rows() -> TestResult
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(plat_org.clone(), plat_db.clone(), plat_root).identity,
+      try_auth_lookup(plat_org.clone(), plat_db.clone(), plat_root)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let org_raw = plat_org.tenant_id;
     let db_raw = plat_db.db_id.get();
@@ -584,7 +590,9 @@ fn rv9_03_wide_table_repl_caches_col_map_and_invalidates_on_schema_change() -> T
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role).identity;
+    let auth = try_auth_lookup(org.clone(), database.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
 
     let col_cnt = 128_usize;

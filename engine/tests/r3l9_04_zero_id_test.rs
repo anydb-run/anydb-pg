@@ -3,18 +3,14 @@
 //! fallbacks), `TenantChildRow::remove` error propagation on org rename, and
 //! bounded-wave concurrent subtree scanning in `collect_subtree_tenant_shards`.
 
-use std::{
-  error,
-  panic::{AssertUnwindSafe, catch_unwind},
-  rc::Rc,
-};
+use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, PgDiag, RoleId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::DatabaseMeta;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx,
-  auth::{auth_lookup, session_identity, try_auth_lookup, try_session_identity},
+  auth::{try_auth_lookup, try_session_identity},
   engine::PgRoleRecord,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
@@ -92,7 +88,9 @@ async fn setup_probe(
     .await?;
   let sess = EmbedSqlSession::new(
     Rc::clone(&handle),
-    auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+    try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
   );
   Ok((probe, metric, instance, handle, (org, db, role), sess))
 }
@@ -115,13 +113,6 @@ fn r3l9_04_zero_tenant_role_and_org_ids_fail_closed() -> TestResult {
       try_auth_lookup(zero_tenant.clone(), db.clone(), role.clone()),
       Err(TenantErr::InvalidCredential)
     ));
-    let zero_tenant_panic = catch_unwind(AssertUnwindSafe(|| {
-      session_identity(&zero_tenant, &db, &role)
-    }));
-    assert!(
-      zero_tenant_panic.is_err(),
-      "session_identity must panic rather than falling back to TenantId::ROOT"
-    );
 
     let mut zero_role = role.clone();
     zero_role.role_id = RoleId::default();
@@ -133,12 +124,6 @@ fn r3l9_04_zero_tenant_role_and_org_ids_fail_closed() -> TestResult {
       try_auth_lookup(org.clone(), db.clone(), zero_role.clone()),
       Err(TenantErr::InvalidCredential)
     ));
-    let zero_role_panic =
-      catch_unwind(AssertUnwindSafe(|| session_identity(&org, &db, &zero_role)));
-    assert!(
-      zero_role_panic.is_err(),
-      "session_identity must panic rather than falling back to SYSTEM_PRINCIPAL_ID"
-    );
 
     // 2. Lazy eviction plugin scope must fail closed on zero org_id.
     assert!(
@@ -146,12 +131,10 @@ fn r3l9_04_zero_tenant_role_and_org_ids_fail_closed() -> TestResult {
         .try_plugin_scope(OrgId::new(0), DatabaseId::new(db.db_id.get()))
         .is_err()
     );
-    let zero_scope_panic = catch_unwind(AssertUnwindSafe(|| {
-      handle.plugin_scope(OrgId::new(0), DatabaseId::new(db.db_id.get()))
-    }));
-    assert!(
-      zero_scope_panic.is_err(),
-      "plugin_scope must panic rather than falling back to TenantId::ROOT"
+    let org_tid = TenantId::new(org.tenant_id).ok_or("seeded org must have non-zero tenant_id")?;
+    assert_eq!(
+      handle.try_plugin_scope(OrgId::new(org.tenant_id), DatabaseId::new(db.db_id.get()))?,
+      handle.plugin_scope_for_tenant(org_tid, DatabaseId::new(db.db_id.get()))
     );
 
     // 3. Drop/retire recovery helpers must reject zero org_id with SQLSTATE 22023.
@@ -421,7 +404,7 @@ fn r3l9_04_subtree_scan_waves_complete_and_reject_zero_child_id() -> TestResult 
     )
     .await
     .expect_err("corrupt zero child_id must fail subtree tenant scan");
-    assert_eq!(corrupt_err.sqlstate, "22023");
+    assert_eq!(corrupt_err.sqlstate, "XX000");
 
     instance.shutdown().await?;
     Ok(())

@@ -12,7 +12,7 @@ use anydb_index::{HANDLE_TAG, Handle, KvHnsw};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession,
-  auth::{PgOrgAuth, auth_lookup},
+  auth::{PgOrgAuth, try_auth_lookup},
   engine::{EngineCtx, RuntimeInvalidation},
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
@@ -136,7 +136,8 @@ fn r36p04_cold_login_registers_and_org_revoked_closes_session() -> TestResult {
     ));
     let _ = engine.unpin_db(OrgId::new(org.tenant_id), db.db_id);
     assert!(engine.reclaim_idle_db(OrgId::new(org.tenant_id), db.db_id));
-    let _ = auth_lookup(org, db, role);
+    let _ =
+      try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -158,7 +159,9 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session_a = EmbedSqlSession::new(Rc::clone(&node_a), auth);
 
     // Partitioned parent HNSW creation bypasses the unconfigured mock PD 58030 guard.

@@ -22,7 +22,7 @@ use anydb_pg_engine::instance::topology::{
 };
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, Result as RuntimeResult, TopologyRuntime,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
   instance::{CoreBoot, InvalidationRx},
 };
@@ -74,7 +74,7 @@ fn idle_disconnects_and_normal_commits_skip_tasks_and_lock_wake() -> TestResult 
     let (org, db, role) = engine
       .seed("r18c5_idle", "r18c5_idle_db", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity;
 
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     exec(&mut session, "CREATE TABLE t_idle (id int8 PRIMARY KEY)").await?;
@@ -214,7 +214,9 @@ fn serializable_reuses_published_lease_without_redundant_get_node_lease() -> Tes
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut s_pin = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     exec(&mut s_pin, "CREATE TABLE t_ssi (id int8 PRIMARY KEY)").await?;
     exec(&mut s_pin, "INSERT INTO t_ssi VALUES (1)").await?;
@@ -301,7 +303,9 @@ fn many_concurrent_serializable_snapshots_track_exact_min_in_order() -> TestResu
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut setup = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     exec(&mut setup, "CREATE TABLE t_min (id int8 PRIMARY KEY)").await?;
     drop(setup);
@@ -465,7 +469,9 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
             )
             .await
             .map_err(|err| err.to_string())?;
-          let auth = auth_lookup(org, db, role).identity;
+          let auth = try_auth_lookup(org, db, role)
+            .expect("auth lookup requires non-zero tenant and role ids")
+            .identity;
           let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
           exec(&mut session, "CREATE TABLE t_mc (id int8 PRIMARY KEY)").await?;
           Ok::<_, String>(session)

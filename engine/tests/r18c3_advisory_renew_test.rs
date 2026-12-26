@@ -6,7 +6,7 @@ use std::{error, rc::Rc, time::Duration};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup,
   instance::run_advisory_renewal_with_period,
 };
 use anydb_pg_proto::SqlSessionSpi;
@@ -56,7 +56,9 @@ fn r18c3_select_one_zero_advisory_writes_with_50_locks() -> TestResult {
     let (org, db, role) = engine
       .seed("adv_org", "adv_db", "adv_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     for lock_key in 1..=50_i64 {
@@ -91,7 +93,7 @@ fn r18c3_disconnect_and_short_lock_churn_do_not_starve_long_lock() -> TestResult
     let (org, db, role) = engine
       .seed("renew_org", "renew_db", "renew_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut holder = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     exec_sql(&mut holder, "SELECT pg_advisory_lock(777)").await?;
     assert_eq!(engine.probe().advisory.held_cnt(), 1);

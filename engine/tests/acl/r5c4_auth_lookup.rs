@@ -14,7 +14,7 @@ use anydb_catalog::{DatabaseMeta, FIRST_USER_OID, MeshLockWake, db_key, db_name_
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::try_auth_lookup,
 };
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -102,7 +102,9 @@ async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dy
 
   let mut admin_sess = EmbedSqlSession::new(
     Rc::clone(&seed_engine),
-    auth_lookup(org.clone(), db0.clone(), admin_role.clone()).identity,
+    try_auth_lookup(org.clone(), db0.clone(), admin_role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
   );
   exec(
     &mut admin_sess,

@@ -252,3 +252,71 @@ fn pl_exception_rollback_discards_notify_and_local_guc() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn ar73_02_nested_pl_cursor_and_multichunk_insert_select_on_default_stack() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(session.execute("CREATE TABLE ar73_src (id int)").await)?;
+    sql(session.execute("CREATE TABLE ar73_dst (id int)").await)?;
+    sql(
+      session
+        .execute("INSERT INTO ar73_src SELECT g FROM generate_series(1, 1600) AS g")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO ar73_dst SELECT id FROM ar73_src WHERE id > 0")
+        .await,
+    )?;
+
+    sql(
+      session
+        .execute(
+          r#"
+          CREATE FUNCTION ar73_leaf_count(lim int) RETURNS int LANGUAGE plpgsql AS $$
+          DECLARE
+            rec record;
+            total int := 0;
+          BEGIN
+            FOR rec IN SELECT id FROM ar73_dst WHERE id <= lim ORDER BY id LOOP
+              total := total + 1;
+            END LOOP;
+            RETURN total;
+          END
+          $$;
+          "#,
+        )
+        .await,
+    )?;
+    sql(
+      session
+        .execute(
+          r#"
+          CREATE FUNCTION ar73_outer_sum(lim int) RETURNS int LANGUAGE plpgsql AS $$
+          DECLARE
+            rec record;
+            acc int := 0;
+          BEGIN
+            acc := ar73_leaf_count(lim);
+            FOR rec IN SELECT count(*) AS cnt FROM ar73_dst LOOP
+              acc := acc + rec.cnt::int;
+            END LOOP;
+            RETURN acc;
+          END
+          $$;
+          "#,
+        )
+        .await,
+    )?;
+
+    let out = sql(session.execute("SELECT ar73_outer_sum(1200)").await)?;
+    assert_eq!(out.row_li.len(), 1);
+    assert_eq!(out.row_li[0][0].as_deref(), Some(b"2800".as_slice()));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

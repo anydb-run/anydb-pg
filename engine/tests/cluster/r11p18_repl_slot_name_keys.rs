@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::repl_slot_key;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::try_auth_lookup};
 use anydb_pg_repl::SlotState;
 use hio::MockRuntime;
 
@@ -45,14 +45,17 @@ fn cluster_view_lists_distinct_slot_names_after_restart() -> TestResult {
         .await?;
       let tid = OrgId::new(org.tenant_id);
       let did = db.db_id;
-      let mut auth = auth_lookup(org, db, role).identity.clone();
+      let mut auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       auth.is_superuser = true;
       let max_name = "a".repeat(63);
       let name_li = ["slot_pref", "slot_pref_x", max_name.as_str()];
       let ts = node.probe().tso.tso().await?;
       let now_ms = tso_physical_ms(ts);
       for name in name_li {
-        let mut slot = SlotState::new(name, "pgoutput", 0x1000);
+        let mut slot = SlotState::try_new(name, "pgoutput", 0x1000)?;
         slot.acquire(7, now_ms, 60_000)?;
         node
           .probe()

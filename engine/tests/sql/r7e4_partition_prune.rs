@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use hio::MockRuntime;
 use probe_store::{ProbeMetric, ProbeStore};
 
@@ -28,7 +28,9 @@ async fn build(
       TimeoutCeiling::default(),
     )
     .await?;
-  let auth = auth_lookup(org, db, role).identity;
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   Ok((EmbedSqlSession::new(engine, auth), metric))
 }
 

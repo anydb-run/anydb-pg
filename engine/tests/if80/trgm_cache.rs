@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 #[cfg(feature = "pg_trgm")]
 use anydb_base::TimeoutCeiling;
 #[cfg(feature = "pg_trgm")]
-use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 #[cfg(feature = "pg_trgm")]
 use hio::MockRuntime;
 
@@ -39,11 +39,15 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
 
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_a, db_a, role_a).identity,
+      try_auth_lookup(org_a, db_a, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut sess_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_b, db_b, role_b).identity,
+      try_auth_lookup(org_b, db_b, role_b)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     sql(try_exec(&mut sess_a, "CREATE EXTENSION pg_trgm").await)?;
@@ -222,7 +226,7 @@ fn if188_pg_trgm_multi_row_dynamic_guc_and_validation_boundaries() -> TestResult
     let (org, db, role) = engine
       .seed("if188_bnd_org", "if188_bnd_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut sess = EmbedSqlSession::new(engine, auth_lookup(org, db, role).identity);
+    let mut sess = EmbedSqlSession::new(engine, try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity);
     sql(try_exec(&mut sess, "CREATE EXTENSION pg_trgm").await)?;
 
     sql(try_exec(&mut sess, "CREATE TABLE t_bnd (id int8 PRIMARY KEY, doc text)").await)?;

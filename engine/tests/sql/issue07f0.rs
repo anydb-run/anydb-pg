@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{
-  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, PgRoleMember, auth::auth_lookup,
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, PgRoleMember, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{BindReq, SqlSessionSpi, TransactionStatus};
 use anydb_spi_tenant::CapMask;
@@ -34,7 +34,10 @@ fn database_scoped_role_is_denied_admin_commands() -> TestResult {
         None,
       ))
       .await?;
-    let auth = auth_lookup(org, database, bob).identity.clone();
+    let auth = try_auth_lookup(org, database, bob)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for sql in [
       "CREATE DATABASE other",
@@ -156,7 +159,10 @@ fn set_role_switches_current_user_and_keeps_session_user() -> TestResult {
         TimeoutBudget::empty(),
       )
       .await?;
-    let auth = auth_lookup(org, database, alice).identity.clone();
+    let auth = try_auth_lookup(org, database, alice)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     assert_eq!(
       text_li(

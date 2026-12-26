@@ -6,9 +6,9 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::Tso;
+use anydb_base::{TimeoutBudget, Tso};
 use anydb_cdc::SafePointRegistration;
-use anydb_ddl::{Error as DdlError, Result as DdlResult, SafePointPlane, SafePointSet};
+use anydb_ddl::{Result as DdlResult, SafePointSet};
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::{EngineId, KeyspaceSlot};
 
@@ -39,14 +39,14 @@ impl RefreshGcBarrier {
     );
     let safe_point = Rc::clone(&engine.runtime.safe_point);
     safe_point
-      .set_barrier(
-        reg.keyspace_id(),
-        reg.service_id(),
+      .set_kv_barrier(
+        &engine.kv_backend(),
+        (reg.keyspace_id(), reg.service_id()),
         ts,
         MATVIEW_GC_BARRIER_TTL_S,
-        Instant::now(),
+        TimeoutBudget::empty(),
       )
-      .map_err(|err| DdlError::HostMsg(err.to_string()))?;
+      .await?;
     Ok(Self {
       reg,
       safe_point,
@@ -57,36 +57,37 @@ impl RefreshGcBarrier {
 
   pub(super) async fn renew_if_due<B: KvStore + Clone + 'static>(
     &self,
-    _engine: &EngineCtx<B>,
+    engine: &EngineCtx<B>,
   ) -> DdlResult<()> {
     if self.last.get().elapsed() < Duration::from_secs(MATVIEW_GC_BARRIER_RENEW_SEC) {
       return Ok(());
     }
     self
       .safe_point
-      .set_barrier(
-        self.reg.keyspace_id(),
-        self.reg.service_id(),
+      .set_kv_barrier(
+        &engine.kv_backend(),
+        (self.reg.keyspace_id(), self.reg.service_id()),
         self.ts.get(),
         MATVIEW_GC_BARRIER_TTL_S,
-        Instant::now(),
+        TimeoutBudget::empty(),
       )
-      .map_err(|err| DdlError::HostMsg(err.to_string()))?;
+      .await?;
     self.last.set(Instant::now());
     Ok(())
   }
   pub(super) async fn release<B: KvStore + Clone + 'static>(
     self,
-    _engine: &EngineCtx<B>,
+    engine: &EngineCtx<B>,
   ) -> DdlResult<()> {
     self
       .safe_point
-      .delete_barrier(
+      .delete_kv_barrier(
+        &engine.kv_backend(),
         self.reg.keyspace_id(),
         self.reg.service_id(),
-        Instant::now(),
+        TimeoutBudget::empty(),
       )
-      .map_err(|err| DdlError::HostMsg(err.to_string()))?;
+      .await?;
     Ok(())
   }
 }

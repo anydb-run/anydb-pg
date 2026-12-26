@@ -1,5 +1,7 @@
 // `INSERT ... [ON CONFLICT ...] [RETURNING ...]` through `InsertExec`.
 
+use anydb_base::cold_stack;
+
 use crate::sql::dml_host::host::{HostCfg, HostKind};
 
 /// Whether a default expression calls `nextval(...)`.
@@ -136,7 +138,7 @@ async fn run_insert<B: KvStore + Clone + 'static>(
     }
   }
   expr_li.extend(expr_ref_li(plan_ref, insert.returning_li.clone())?);
-  let (stmt_slot, corr) = pinned(|| dml_statement_slot(&ctx, &expr_li)).await?;
+  let (stmt_slot, corr) = cold_stack(dml_statement_slot(&ctx, &expr_li)).await?;
   let ctx = DmlExecCtx {
     slot: &stmt_slot,
     ..ctx
@@ -173,27 +175,28 @@ async fn run_insert<B: KvStore + Clone + 'static>(
   let source_row_li = if stream_input {
     Vec::new()
   } else if let Some(source) = insert.source_plan {
-    pinned(|| {
-      execute_query_plan_with_cte(
-        bridge,
-        ctx.plan,
-        ctx.param_li.to_vec(),
-        Some(source),
-        None,
-        Some(ctx.cte_state),
-      )
-    })
+    cold_stack(execute_query_plan_with_cte(
+      bridge,
+      ctx.plan,
+      ctx.param_li.to_vec(),
+      Some(source),
+      None,
+      Some(ctx.cte_state),
+    ))
     .await?
   } else {
-    pinned(|| super::util_bridge::value_row_li(&ctx, (insert.source_li.clone(), insert.row_len)))
-      .await?
+    cold_stack(super::util_bridge::value_row_li(
+      &ctx,
+      (insert.source_li.clone(), insert.row_len),
+    ))
+    .await?
   };
   let row_id_cnt = if pk_col_li.is_empty() {
     source_row_li.len()
   } else {
     0
   };
-  let row_id_li = pinned(|| reserve_row_id_li(bridge, &table, row_id_cnt)).await?;
+  let row_id_li = cold_stack(reserve_row_id_li(bridge, &table, row_id_cnt)).await?;
   let host = EmbedDmlHost::new(
     bridge,
     HostCfg {
@@ -233,7 +236,7 @@ async fn run_insert<B: KvStore + Clone + 'static>(
       let default = &default_col_li[pos];
       let value = match default_host.as_mut() {
         Some(default_host) => {
-          pinned(|| prefetch_default_nextval_li(bridge, &default.expr)).await?;
+          cold_stack(prefetch_default_nextval_li(bridge, &default.expr)).await?;
           let raw = default_host
             .eval_row_expr(&table, default.expr.as_str(), None, None)
             .map_err(pl_diag_err)?;
@@ -276,16 +279,14 @@ async fn run_insert<B: KvStore + Clone + 'static>(
     let source = insert
       .source_plan
       .ok_or_else(|| internal("INSERT source plan is missing"))?;
-    pinned(|| {
-      compile_dml_input(
-        bridge,
-        ctx.plan,
-        source,
-        ctx.param_li,
-        ctx.cte_state,
-        ctx.sys_host.clone(),
-      )
-    })
+    cold_stack(compile_dml_input(
+      bridge,
+      ctx.plan,
+      source,
+      ctx.param_li,
+      ctx.cte_state,
+      ctx.sys_host.clone(),
+    ))
     .await?
   } else {
     values_exec(input_type_li(&table, &cfg_col_li), input_row_li)
@@ -325,7 +326,7 @@ async fn run_insert<B: KvStore + Clone + 'static>(
   if let Some(auto_id) = deferred_identity(bridge, &table, &full, defer_autoid)? {
     exec = exec.with_auto_id(auto_id);
   }
-  pinned(|| drive_insert_exec(exec, bridge, ctx.sys_host.as_ref(), host)).await
+  cold_stack(drive_insert_exec(exec, bridge, ctx.sys_host.as_ref(), host)).await
 }
 
 #[inline(never)]
@@ -337,7 +338,7 @@ async fn drive_insert_exec<B: KvStore + Clone + 'static>(
 ) -> PgResult<DmlOut<B>> {
   let mut exec_ctx = exec_context(bridge, sys_host);
   let mut row_li = Vec::new();
-  while let Some(chunk) = pinned(|| exec.next_chunk_with_host(&mut exec_ctx, &mut host))
+  while let Some(chunk) = cold_stack(exec.next_chunk_with_host(&mut exec_ctx, &mut host))
     .await
     .map_err(exec_diag)?
   {

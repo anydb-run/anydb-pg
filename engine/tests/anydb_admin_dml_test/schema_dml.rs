@@ -30,11 +30,11 @@ fn r14_write_policies_and_controlled_direct_validation() -> TestResult {
 
     let mut admin_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), db.clone(), admin_role).identity,
+      try_auth_lookup(tenant.clone(), db.clone(), admin_role).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
     let mut plain_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), db, plain_role).identity,
+      try_auth_lookup(tenant.clone(), db, plain_role).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
     let tid = tenant.tenant_id;
 

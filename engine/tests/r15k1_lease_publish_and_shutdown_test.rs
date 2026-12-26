@@ -20,7 +20,7 @@ use anydb_pg_engine::run_topology_with_boot as run_test_topology;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, Error as RuntimeError, Result as RuntimeResult,
   RuntimeInvalidation, TopologyRuntime,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
   instance::{
     InvalidationRx,
@@ -86,7 +86,9 @@ async fn seed_table<B: KvStore + Clone + 'static>(
     .seed(org_name, db_name, "admin", TimeoutCeiling::default())
     .await
     .map_err(|err| err.to_string())?;
-  let identity = auth_lookup(org, db, role).identity;
+  let identity = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let mut session = EmbedSqlSession::new(Rc::clone(engine), identity.clone());
   exec(
     &mut session,

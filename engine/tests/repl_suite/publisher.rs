@@ -9,7 +9,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
+    let auth = try_auth_lookup(org.clone(), database.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(

@@ -33,9 +33,7 @@ use ordkey::prefix_end;
 
 use crate::{
   catalog_store::codec::decode_publication_entry,
-  cdc_feed::{
-    BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed, delete_gc_barrier, set_gc_barrier,
-  },
+  cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
   engine::{DEFAULT_SCHEMA_ID, OrgCatalog, PublicationEntry},
   sql::ddl::storage::{decode_truncate_marker, truncate_marker_key},
 };
@@ -690,20 +688,31 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> ReplBackend
     ttl: i64,
   ) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    set_gc_barrier(
-      self.safe_point.as_ref(),
-      keyspace_id,
-      service_id,
-      Tso::new(safe_point),
-      ttl,
-    )
-    .map(|_| ())
-    .map_err(|err| Error::Backend(err.to_string()))
+    self
+      .safe_point
+      .set_kv_barrier(
+        self.catalog.backend(),
+        (keyspace_id, service_id),
+        safe_point,
+        ttl,
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map(|_| ())
+      .map_err(|err| Error::Backend(err.to_string()))
   }
 
   async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
     let keyspace_id = self.keyspace.id().get();
-    delete_gc_barrier(self.safe_point.as_ref(), keyspace_id, service_id)
+    self
+      .safe_point
+      .delete_kv_barrier(
+        self.catalog.backend(),
+        keyspace_id,
+        service_id,
+        TimeoutBudget::empty(),
+      )
+      .await
       .map(|_| ())
       .map_err(|err| Error::Backend(err.to_string()))
   }

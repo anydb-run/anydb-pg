@@ -20,7 +20,7 @@ use std::{
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::auth_lookup,
+  AnyDbBuilder, AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_plugin::{PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest};
@@ -153,7 +153,9 @@ async fn build_suite(plugin: bool) -> Result<Suite, Box<dyn error::Error>> {
     .seed("acme", "acme_db", "anydb", TimeoutCeiling::default())
     .await
     .map_err(|err| format!("seed: {err:?}"))?;
-  let auth = auth_lookup(org_meta, db_meta, role_meta).identity;
+  let auth = try_auth_lookup(org_meta, db_meta, role_meta)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   Ok(Suite {
     engine: Rc::clone(&engine),
     admin: EmbedSqlSession::new(engine, auth),

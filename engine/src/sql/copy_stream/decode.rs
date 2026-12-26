@@ -16,9 +16,7 @@ impl CopyInDecoder {
       tail_scan,
       tail_pos: 0,
       bin_buf: Vec::new(),
-      bin_head: 0,
-      binary_header_done: false,
-      binary_trailer_done: false,
+      bin_reader: BinaryReader::new(),
       row_li: Vec::new(),
       row_byte: 0,
       raw_cap,
@@ -80,7 +78,10 @@ impl CopyInDecoder {
   /// Unparsed raw bytes currently retained by the active format buffer.
   pub(super) fn raw_len(&self) -> usize {
     if self.tail_scan.is_none() {
-      self.bin_buf.len().saturating_sub(self.bin_head)
+      self
+        .bin_buf
+        .len()
+        .saturating_sub(self.bin_reader.consumed())
     } else {
       self.tail.len().saturating_sub(self.tail_head)
     }
@@ -111,7 +112,7 @@ impl CopyInDecoder {
     if self.error.is_some() || self.parser.ended() {
       return Ok(data.len());
     }
-    if self.binary_trailer_done {
+    if self.bin_reader.is_complete() {
       if self.raw_len() > 0 || !data.is_empty() {
         self.fail_deferred(after_eof_diag());
       }
@@ -199,14 +200,15 @@ impl CopyInDecoder {
   /// Finalizes the raw tail after every decoded batch was delivered.
   pub(crate) fn take_final_row_li(&mut self) -> PgResult<Vec<DataRow>> {
     if self.tail_scan.is_none() {
-      if self.binary_trailer_done && self.bin_buf.len() > self.bin_head {
+      let consumed = self.bin_reader.consumed();
+      if self.bin_reader.is_complete() && self.bin_buf.len() > consumed {
         self.bin_buf.clear();
-        self.bin_head = 0;
+        self.bin_reader = BinaryReader::new();
         return Err(after_eof_diag());
       }
-      if self.bin_buf.len() > self.bin_head {
+      if self.bin_buf.len() > consumed {
         self.bin_buf.clear();
-        self.bin_head = 0;
+        self.bin_reader = BinaryReader::new();
         return Err(pg_error(SQLSTATE_BAD_COPY, "truncated binary COPY row"));
       }
       return Ok(Vec::new());
@@ -261,16 +263,13 @@ impl CopyInDecoder {
   /// Drops the inbound buffers of a rejected stream.
   pub(super) fn reset_stream(&mut self) {
     self.clear_staging();
-    self.binary_header_done = false;
-    self.binary_trailer_done = false;
   }
 
   /// Drops every decoded and raw staging buffer.
   pub(super) fn clear_staging(&mut self) {
     self.clear_tail();
     self.bin_buf.clear();
-    self.bin_head = 0;
-    self.binary_trailer_done = false;
+    self.bin_reader = BinaryReader::new();
     self.row_li.clear();
     self.row_byte = 0;
     self.flush_requested = false;

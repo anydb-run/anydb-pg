@@ -31,7 +31,7 @@ use super::{
   util::{bind_context, column_desc, is_pl_utility_ddl, pl_diag, vm_error},
 };
 use crate::{
-  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx, OrgId},
+  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx},
   plugin_txn::PluginTxnState,
   sql::{
     ddl::{PluginDdl, is_subtxn_ddl_safe, try_exec_ddl},
@@ -308,10 +308,9 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       abort: Some(req.abort.clone()),
     });
     let plugin_txn = req.plugin_txn.unwrap_or_else(|| {
-      let scope = req.engine.plugin_scope(
-        OrgId::new(req.auth.tenant_id.get()),
-        DatabaseId::new(req.auth.db_id.get()),
-      );
+      let scope = req
+        .engine
+        .plugin_scope_for_tenant(req.auth.tenant_id, DatabaseId::new(req.auth.db_id.get()));
       Rc::new(RefCell::new(PluginTxnState::new(scope)))
     });
     let index_overlay = req

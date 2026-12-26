@@ -48,7 +48,6 @@ use anydb_fts::{
   key::GinConfig,
   store::{GinDocAlloc, GinDocKey, GinStore, GinWriteKey},
 };
-use anydb_fts_core::{TsConfig, TsQuery, TsVector, parse_or_tokenize_vector};
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};
 use anydb_partition::{
   PartBound, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
@@ -75,6 +74,7 @@ use anydb_trigger::{
   TransitionSpill, TransitionTable, TriggerHost, TriggerMeta, TriggerRunner, TriggerSet,
   is_anydb_invoke_fn, parse_invoke_path,
 };
+use fts_kernel::{TsConfig, TsQuery, TsVector, parse_or_tokenize_vector};
 pub(crate) use gin_pending::*;
 use hio::fs as hio_fs;
 use hio_sync::{AbortToken, Notify};
@@ -87,8 +87,7 @@ pub use model::*;
 pub use partition::key_kind_li_for;
 pub(crate) use pg_oid::{RetOidEntry, pl_ret_oid_cached};
 pub(crate) use routine_acl::{
-  PRIV_EXECUTE, apply_execute_delta, check_execute, copy_acl, drop_acl, ensure_default_acl,
-  execute_grantee_li,
+  PRIV_EXECUTE, check_execute, copy_acl, drop_acl, ensure_default_acl, execute_grantee_li,
 };
 pub(crate) use routine_auth::{definer_identity, definer_identity_in, require_routine_owner};
 pub(crate) use search::{PreparedTableTier2, RestoreHooks, build_gin_entry};

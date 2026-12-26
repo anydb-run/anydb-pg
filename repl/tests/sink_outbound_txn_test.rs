@@ -30,7 +30,7 @@ fn outbound_txn_state_orders_pending_begun_and_streaming() {
 
 #[test]
 fn lease_guard_arms_only_for_an_owned_slot() {
-  let mut slot = SlotState::new("sink_tests", "pgoutput", 0);
+  let mut slot = SlotState::try_new("sink_tests", "pgoutput", 0).expect("valid slot state");
   assert!(!owns_lease(&slot));
   slot.lease_owner = 42;
   assert!(owns_lease(&slot));

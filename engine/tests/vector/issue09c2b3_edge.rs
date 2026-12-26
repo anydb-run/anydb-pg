@@ -8,7 +8,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -31,7 +31,10 @@ async fn new_spi_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn 
   let (org, database, role) = engine
     .seed("edge", "edge_db", "edge_user", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok(EmbedSqlSession::new(engine, auth))
 }
 

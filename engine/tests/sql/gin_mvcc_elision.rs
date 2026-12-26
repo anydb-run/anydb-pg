@@ -10,7 +10,7 @@ use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_engine::{
   AnyDbConfig, CreateRoleSpec, EmbedSqlSession, EngineCtx, PgRoleRecord, QueryOutcome,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plan::{BindContext, OFFLINE_DB_NAME, PlanId, PlanNode, RoleContext, SchemaSnapshot};
@@ -53,7 +53,10 @@ async fn new_pair() -> Result<
   Box<dyn error::Error>,
 > {
   let (engine, org, db, role) = new_engine().await?;
-  let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+  let auth = try_auth_lookup(org.clone(), db.clone(), role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   let s2 = EmbedSqlSession::new(Rc::clone(&engine), auth);
   Ok((engine, org, db, s1, s2))
@@ -351,7 +354,7 @@ fn rls_filter_over_scan_keeps_gin_elision_guard() -> TestResult {
         exec(&mut owner, "GRANT SELECT ON rls_docs TO bob").await?;
         let mut bob = EmbedSqlSession::new(
           Rc::clone(&engine),
-          auth_lookup(org, db, bob_role).identity.clone(),
+          try_auth_lookup(org, db, bob_role).expect("auth lookup requires non-zero tenant and role ids").identity.clone(),
         );
 
         // The WHERE predicate becomes a `Filter` above the RLS `Scan`; the
@@ -578,7 +581,7 @@ fn gin_write_joins_the_base_table_commit() -> TestResult {
         let (org, db, role) = engine
           .seed("gin_org", "gin_db", "gin_user", TimeoutCeiling::default())
           .await?;
-        let auth = auth_lookup(org, db, role).identity.clone();
+        let auth = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
         let mut writer = EmbedSqlSession::new(engine, auth);
         setup_docs(&mut writer).await?;
         let commit_before = metric.write_commit_cnt.get();

@@ -17,12 +17,12 @@ use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableKey};
 use anydb_cdc::{InvalidationKey, WatchPayload};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_net::{
-  CancelRegistry, CoreHook, CoreServer, IdleSlotHandle, NetListener, NetTcpStream, NetUdsStream,
-  Shutdown,
+  CancelRegistry, CoreHook, CoreServer, IdleConnPool, IdleParkReq, IdleSlotHandle, NetListener,
+  NetTcpStream, NetUdsStream, Shutdown,
 };
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, CreateRoleSpec, EmbedSqlSession, Error as AnydbError,
-  RuntimeInvalidation, auth::auth_lookup, cluster::LocalAbortHook,
+  RuntimeInvalidation, auth::try_auth_lookup, cluster::LocalAbortHook,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_server::{
@@ -35,8 +35,9 @@ use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
 use cdc::{rt, scalar};
 use flaky_feed::FlakyFeed;
-use hio::current_net_core;
+use hio::{current_net_core, tcp::TcpStream};
 use hio_conn::{CoreCfg, ListenerCfg};
+use hio_exec::timeout;
 use hio_sync::{AbortSource, AbortToken};
 use simple::exec;
 use support::SimEngine;
@@ -111,14 +112,21 @@ pub(super) fn attach_listener_slots(
   Ok((core, slots))
 }
 
-pub(super) fn park_test_session(
-  slots: &IdleSlotHandle<PgIdleSession>,
+pub(super) struct ParkedFixture {
+  _core: CoreServer<StubHandler, StubHook>,
+  _abort: AbortSource,
+  pub(super) pool: IdleConnPool<PgIdleSession>,
+  pub(super) slots: IdleSlotHandle<PgIdleSession>,
+  _clients: Vec<TcpStream>,
+}
+
+pub(super) fn build_test_session(
   pid: u32,
   org_id: OrgId,
   db_id: DatabaseId,
   admitted: Tso,
   secret: CancelSecret,
-) {
+) -> PgIdleSession {
   const FALLBACK_PRINCIPAL: PrincipalId = PrincipalId::from_nonzero(NonZeroU64::MIN);
   let auth = Rc::new(SessionIdentity {
     engine_id: EngineId::PG,
@@ -134,7 +142,7 @@ pub(super) fn park_test_session(
     require_tls: false,
     timeout_ceiling_ms: u64::MAX,
   });
-  let session = PgIdleSession {
+  PgIdleSession {
     pid,
     conn_epoch: 0,
     proto_ver: anydb_pg_proto::PROTOCOL_VERSION_3 as u32,
@@ -146,9 +154,70 @@ pub(super) fn park_test_session(
     peer: None,
     idle_timeout_ms: 0,
     admitted,
+  }
+}
+
+pub(super) async fn park_real_sessions(
+  idle: &IdlePoolGroup,
+  sessions: Vec<PgIdleSession>,
+) -> Result<ParkedFixture, Box<dyn error::Error>> {
+  let (core, _) = attach_listener_slots(idle)?;
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )?;
+  let addr = listener.tcp_addr()?;
+  let mut pool: IdleConnPool<PgIdleSession> = IdleConnPool::new(Duration::from_secs(60), 64)?;
+  let slots = pool.slot_handle();
+  idle.attach(slots.clone(), core.idle_sweep_waker());
+
+  let count = sessions.len();
+  let abort = AbortSource::new();
+  let server_token = abort.token();
+
+  let server = async move {
+    for session in sessions {
+      let conn = listener.accept_plain().await?;
+      let transport = conn.into_idle_transport()?;
+      let pid = session.pid;
+      let tenant_id = Some(session.auth.tenant_id);
+      pool.park(
+        u64::from(pid),
+        IdleParkReq {
+          io: transport.io,
+          tls: transport.tls,
+          abort: server_token.clone(),
+          session,
+          idle_timeout_ms: 0,
+          deep_delay_ms: 0,
+          tenant_id,
+          deadline_ms: None,
+        },
+      )?;
+    }
+    Ok::<_, Box<dyn error::Error>>(pool)
   };
-  let token = AbortSource::new().token();
-  slots.test_insert(u64::from(pid), session, token);
+
+  let client = async move {
+    let mut conns = Vec::with_capacity(count);
+    for _ in 0..count {
+      conns.push(TcpStream::connect(current_net_core(), addr).await?);
+    }
+    Ok::<_, Box<dyn error::Error>>(conns)
+  };
+
+  let (pool, clients) = timeout(Duration::from_secs(10), hio::try_join(server, client))
+    .await
+    .map_err(|_| "park timeout")??;
+
+  Ok(ParkedFixture {
+    _core: core,
+    _abort: abort,
+    pool,
+    slots,
+    _clients: clients,
+  })
 }
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -239,7 +308,9 @@ async fn bind_disabled_user_session(
       None,
     ))
     .await?;
-  let auth = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+  let auth = try_auth_lookup(org.clone(), db.clone(), role.clone())
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let user_id = UserId::new(role.role_id.get());
   let event_li = drain_after_commit(instance).await?;
   for (_, event) in event_li {

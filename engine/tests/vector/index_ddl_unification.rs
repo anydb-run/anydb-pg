@@ -1,12 +1,12 @@
-//! Unified index DDL regression coverage: binary `EXPR_MAGIC` expressions and
-//! partial predicates in the DML arbiter, durable GIN backfill, non-registrable
+//! Unified index DDL regression coverage: binary expressions and partial
+//! predicates in the DML arbiter, durable GIN backfill, non-registrable
 //! `jsonb` GIN, partitioned GIN fan-out, online HNSW and `DROP INDEX` eviction.
 
 use std::error;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{IndexKind, IndexMeta};
-use anydb_index::EXPR_MAGIC;
+use anydb_index::is_binary_expr;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx};
 use ddl::new_session;
@@ -17,6 +17,12 @@ use hio::MockRuntime;
 use crate::{ddl, ddl_error, ddl_query};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+#[derive(Debug, icode::Encode, icode::Decode, PartialEq, Eq)]
+enum IndexKindWire {
+  Registered(u8),
+  NonRegistrable,
+}
 
 fn index_of(
   engine: &EngineCtx<ScopedMemKvStore>,
@@ -109,7 +115,7 @@ fn table_id(
 }
 
 fn is_binary(raw: &[u8]) -> bool {
-  raw.starts_with(&EXPR_MAGIC.to_le_bytes())
+  is_binary_expr(raw)
 }
 
 async fn nearest_phnsw(
@@ -242,7 +248,13 @@ fn jsonb_gin_is_non_registrable_and_reload_safe() -> TestResult {
     .await?;
     let tid = table_id(&engine, org_id, db_id, "jdocs")?;
     let index = index_of(&engine, org_id, db_id, "jdocs", "jdocs_gin")?;
-    assert!(matches!(&index.kind, IndexKind::Gin { raw } if raw.as_slice() == b"GIN0"));
+    let expected_raw = icode::encode(&IndexKindWire::NonRegistrable);
+    assert!(matches!(
+      &index.kind,
+      IndexKind::Gin { raw }
+        if raw == &expected_raw
+          && matches!(icode::decode::<IndexKindWire>(raw), Ok(IndexKindWire::NonRegistrable))
+    ));
     assert!(!engine.tier2.has_gin(tid));
     engine.mark_db_stale(org_id, db_id, 0, None);
     engine

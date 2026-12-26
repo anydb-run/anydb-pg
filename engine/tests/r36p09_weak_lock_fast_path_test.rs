@@ -7,7 +7,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup, engine::EngineCtx};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup, engine::EngineCtx};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -53,7 +53,7 @@ fn r36p09_steady_autocommit_weak_lock_issues_zero_meta_obj_gets() -> TestResult 
     let (org, db, role) = engine
       .seed("r36p09_org", "r36p09_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(

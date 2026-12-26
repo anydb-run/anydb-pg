@@ -28,8 +28,9 @@ mod fe;
 mod ident;
 mod limit;
 mod oid;
-mod repl;
-mod scram;
+mod repl {
+  pub use pg_output::PgLsn;
+}
 mod spi;
 mod sqlstate;
 mod startup;
@@ -53,15 +54,17 @@ pub use limit::{
   MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN,
 };
 pub use oid::{DynamicOidMap, FormatCode};
-pub use repl::{
-  COLUMN_FLAG_PART_OF_KEY, OldTuple, PgLsn, PgOutputColumn, PgOutputMsg, PgOutputVersion, ReplMsg,
-  TupleData, TupleValue,
+pub use pg_output::{
+  COLUMN_FLAG_PART_OF_KEY, Error as PgOutputError, OldTuple, PgLsn, PgOutputColumn, PgOutputMsg,
+  PgOutputVersion, ReplMsg, TupleData, TupleValue,
 };
-pub use scram::{
-  ClientExchange, ClientFinalMessage, ClientFirstMessage, SCRAM_DEFAULT_ITERATION, SCRAM_KEY_LEN,
-  SCRAM_MAX_ITERATION, SCRAM_MAX_NONCE_LEN, SCRAM_MAX_SALT_LEN, SCRAM_METHOD_LI,
-  SCRAM_RAW_NONCE_LEN, SCRAM_SALT_LEN, SCRAM_SHA_256, ScramError, ScramResult, ServerExchange,
-  ServerFirstMessage, ServerSecret, random_nonce, random_salt,
+pub use scram_sha256::{
+  ChannelBinding, ClientExchange, ClientFinalMessage, ClientFirstMessage, Gs2CbindFlag,
+  SCRAM_DEFAULT_ITERATION, SCRAM_KEY_LEN, SCRAM_MAX_CLIENT_FIRST_BARE_LEN, SCRAM_MAX_ITERATION,
+  SCRAM_MAX_NONCE_LEN, SCRAM_MAX_SALT_LEN, SCRAM_MAX_SIDE_NONCE_LEN, SCRAM_MAX_USERNAME_LEN,
+  SCRAM_METHOD_LI, SCRAM_MIN_ITERATION, SCRAM_PLUS_METHOD_LI, SCRAM_RAW_NONCE_LEN, SCRAM_SALT_LEN,
+  SCRAM_SHA_256, SCRAM_SHA_256_PLUS, ScramError, ScramResult, ServerExchange, ServerFirstMessage,
+  ServerSecret, random_nonce, random_salt,
 };
 pub use spi::{
   AuthLookup, BindReq, CopyOutStart, CopyOutStep, ExecOutput, GucDelta, GucSetting,
@@ -88,3 +91,20 @@ pub use value::{
   encode_datum_typed_tz, encode_record_array_binary, encode_record_array_shaped,
   encode_record_binary, write_pg_array_binary, write_pg_array_binary_oid,
 };
+
+impl From<PgOutputError> for ProtoError {
+  fn from(err: PgOutputError) -> Self {
+    match err {
+      PgOutputError::Eof { need, got } => Self::Eof { need, got },
+      PgOutputError::UnknownTag(tag) => Self::UnknownTag(tag),
+      PgOutputError::MissingNul => Self::MissingNul,
+      PgOutputError::Utf8(err) => Self::Utf8(err),
+      PgOutputError::EmbeddedNul(what) => Self::EmbeddedNul(what),
+      PgOutputError::BadValue(what) => Self::BadValue(what),
+      PgOutputError::BadNumber(what, val) => Self::BadNumber(what, val),
+      PgOutputError::Trailing(len) => Self::Trailing(len),
+      PgOutputError::TooLarge => Self::TooLarge,
+      PgOutputError::LengthLimit { what, len } => Self::LengthLimit { what, len },
+    }
+  }
+}

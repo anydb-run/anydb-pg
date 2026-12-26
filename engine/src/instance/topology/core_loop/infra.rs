@@ -2,6 +2,35 @@
 
 use super::*;
 
+struct InfraCdcRetry<'a> {
+  idle: &'a mut bool,
+  backoff_ms: &'a mut u64,
+  retry_at_ms: &'a mut u64,
+}
+
+fn apply_infra_cdc_recovery<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>>(
+  engine: &Rc<EngineCtx<B>>,
+  cdc: &mut cdc::CatalogFeed<S>,
+  watch: &mut anydb_cdc::WatchRouter<PlatWake>,
+  coordinator: &Rc<RefCell<NodeCoordinator>>,
+  reason: &str,
+  retry: InfraCdcRetry<'_>,
+) -> CoreResult<(), String> {
+  let ts = cdc.checkpoint();
+  cdc.restart(engine).map_err(|err| err.to_string())?;
+  log::warn!("anydb: infra catalog CDC feed failed, rebuilding from {ts}: {reason}");
+  let ts = Tso::new(ts);
+  engine.begin_cdc_gap(ts);
+  engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
+  cdc::publish_invalidation(watch, InvalidationKey::All, ts)?;
+  record_published_invalidation(coordinator, InvalidationKey::All, ts.get());
+  engine.report_applied_control_ts();
+  *retry.idle = false;
+  *retry.backoff_ms = cdc::next_backoff(*retry.backoff_ms);
+  *retry.retry_at_ms = unix_now_ms().saturating_add(*retry.backoff_ms);
+  Ok(())
+}
+
 /// Runs the dedicated Infra core until the stop channel closes.
 pub(crate) async fn infra_core<B, S, Boot, Bf>(
   cfg: &AnyDbConfig,
@@ -247,7 +276,7 @@ where
     // A feed body that already reported "nothing ready" is parked for the
     // bounded window instead of being polled again immediately.
     let cdc_next = async {
-      if cdc_idle || unix_now_ms() < cdc_retry_at_ms {
+      if (cdc_idle && !cdc.has_tenant_cdc_gap()) || unix_now_ms() < cdc_retry_at_ms {
         pending().await
       } else {
         cdc.next().await
@@ -278,61 +307,92 @@ where
       Either::Right(Either::Right(())) => {}
       Either::Left(Either::Left(Either::Left(batch))) => match batch {
         Ok(Some(batch)) => {
-          // The feed delivered committed rows again, so the reconnect gap is
-          // re-confirmed before the next status query observes it.
-          engine.end_cdc_gap();
-          coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
-          cdc::extract_control_invalidation_li(&batch.change_li, &mut control_li);
-          coalesced_li.append(&mut control_li);
-          coalesced_li.sort_by_key(|&(_, commit_ts)| commit_ts);
-          for &(key, commit_ts) in &coalesced_li {
-            engine.apply_cdc_invalidation(key, commit_ts);
-            cdc::publish_invalidation(&mut watch, key, commit_ts)?;
-            record_published_invalidation(&coordinator, key, commit_ts.get());
-          }
-          for (revoke, commit_ts) in engine.apply_user_change_li(&batch.change_li) {
-            let invalidation = RuntimeInvalidation::for_user_revoke(revoke, commit_ts);
-            for tx in user_tx_li.iter_mut().flatten() {
-              tx.send(invalidation)
-                .await
-                .map_err(|_| String::from("SQL core dropped its user invalidation endpoint"))?;
+          if let Err(gap_ts) = cdc.replay_failed_tenant_cdc(&engine).await {
+            apply_infra_cdc_recovery(
+              &engine,
+              &mut cdc,
+              &mut watch,
+              &coordinator,
+              &format!("tenant CDC replay failed at ts {}", gap_ts.get()),
+              InfraCdcRetry {
+                idle: &mut cdc_idle,
+                backoff_ms: &mut cdc_backoff_ms,
+                retry_at_ms: &mut cdc_retry_at_ms,
+              },
+            )?;
+          } else {
+            // The feed delivered committed rows again, so the reconnect gap is
+            // re-confirmed before the next status query observes it.
+            engine.end_cdc_gap();
+            coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
+            cdc::extract_control_invalidation_li(&batch.change_li, &mut control_li);
+            coalesced_li.append(&mut control_li);
+            coalesced_li.sort_by_key(|&(_, commit_ts)| commit_ts);
+            for &(key, commit_ts) in &coalesced_li {
+              engine.apply_cdc_invalidation(key, commit_ts);
+              cdc::publish_invalidation(&mut watch, key, commit_ts)?;
+              record_published_invalidation(&coordinator, key, commit_ts.get());
+            }
+            for (revoke, commit_ts) in engine.apply_user_change_li(&batch.change_li) {
+              let invalidation = RuntimeInvalidation::for_user_revoke(revoke, commit_ts);
+              for tx in user_tx_li.iter_mut().flatten() {
+                tx.send(invalidation)
+                  .await
+                  .map_err(|_| String::from("SQL core dropped its user invalidation endpoint"))?;
+              }
+            }
+            if let Err(gap_ts) =
+              cdc::apply_node_lease_change_li(&engine, &mut cdc, &batch.change_li)
+            {
+              apply_infra_cdc_recovery(
+                &engine,
+                &mut cdc,
+                &mut watch,
+                &coordinator,
+                &format!("tenant CDC enqueue failed at ts {}", gap_ts.get()),
+                InfraCdcRetry {
+                  idle: &mut cdc_idle,
+                  backoff_ms: &mut cdc_backoff_ms,
+                  retry_at_ms: &mut cdc_retry_at_ms,
+                },
+              )?;
+            } else {
+              dispatch_infra_signal_li(
+                &engine,
+                &batch.change_li,
+                batch.resolved_ts,
+                &mut signal_tx_li,
+              )
+              .await;
+              engine.report_applied_control_ts();
+              cdc_idle = batch.change_li.is_empty();
+              cdc_idle_until_ms = if cdc_idle {
+                unix_now_ms().saturating_add(CDC_IDLE_POLL_MS)
+              } else {
+                0
+              };
+              cdc_backoff_ms = 0;
+              cdc_retry_at_ms = 0;
             }
           }
-          cdc::apply_node_lease_change_li(&engine, &batch.change_li);
-          dispatch_infra_signal_li(
-            &engine,
-            &batch.change_li,
-            batch.resolved_ts,
-            &mut signal_tx_li,
-          )
-          .await;
-          engine.report_applied_control_ts();
-          cdc_idle = batch.change_li.is_empty();
-          cdc_idle_until_ms = if cdc_idle {
-            unix_now_ms().saturating_add(CDC_IDLE_POLL_MS)
-          } else {
-            0
-          };
-          cdc_backoff_ms = 0;
-          cdc_retry_at_ms = 0;
         }
         Ok(None) => {
           cdc_idle = true;
           cdc_idle_until_ms = unix_now_ms().saturating_add(CDC_IDLE_POLL_MS);
         }
         Err(err) => {
-          let ts = cdc.checkpoint();
-          cdc.restart(&engine).map_err(|err| err.to_string())?;
-          log::warn!("anydb: infra catalog CDC feed failed, rebuilding from {ts}: {err}");
-          let ts = Tso::new(ts);
-          engine.begin_cdc_gap(ts);
-          engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
-          cdc::publish_invalidation(&mut watch, InvalidationKey::All, ts)?;
-          record_published_invalidation(&coordinator, InvalidationKey::All, ts.get());
-          engine.report_applied_control_ts();
-          cdc_idle = false;
-          cdc_backoff_ms = cdc::next_backoff(cdc_backoff_ms);
-          cdc_retry_at_ms = unix_now_ms().saturating_add(cdc_backoff_ms);
+          apply_infra_cdc_recovery(
+            &engine,
+            &mut cdc,
+            &mut watch,
+            &coordinator,
+            &err.to_string(),
+            InfraCdcRetry {
+              idle: &mut cdc_idle,
+              backoff_ms: &mut cdc_backoff_ms,
+              retry_at_ms: &mut cdc_retry_at_ms,
+            },
+          )?;
         }
       },
       Either::Left(Either::Left(Either::Right(src))) => match src {
@@ -406,6 +466,7 @@ where
     // Publish as soon as the applied catalog version advances: schema
     // convergence barriers poll the lease row, so waiting for the periodic
     // heartbeat would stall every local DDL for up to a third of the TTL.
+    engine.safe_point().sync_expired(Instant::now());
     let applied_ver = engine.node_applied_control_ts();
     let active_oldest = engine.oldest_active_start_ts();
     if lease_stamp.ms == 0

@@ -7,7 +7,7 @@ use std::{error, fmt::Display, rc::Rc};
 use anydb_base::{PgDiag, TimeoutBudget};
 use anydb_catalog::{is_meta_table, table_id_of};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -96,7 +96,9 @@ fn ddl_if_exists_if_not_exists_and_cross_node_conflicts_never_scan() -> TestResu
     let (org, db, role) = engine_a
       .seed("acme", "db1", "alice", Default::default())
       .await?;
-    let auth_a = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+    let auth_a = try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine_a), auth_a);
 
     // Warm up lazy db load and role/ACL directory on Node A and Node B before
@@ -108,7 +110,9 @@ fn ddl_if_exists_if_not_exists_and_cross_node_conflicts_never_scan() -> TestResu
     let engine_b = Rc::new(EngineCtx::from_backend_with_keyspace(
       store_b, keyspace, &cfg,
     )?);
-    let auth_b = auth_lookup(org, db, role).identity;
+    let auth_b = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine_b), auth_b);
     // Trigger lazy db load + ACL warm-up on Node B before measuring conflict checks.
     exec(&mut sess_b, "CREATE SCHEMA IF NOT EXISTS warmup_b_ns").await?;

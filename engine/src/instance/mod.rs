@@ -23,7 +23,7 @@ use std::{
 };
 
 use anydb_base::{Error as BaseError, LeaseOwnerId, TimeoutBudget, Tso};
-use anydb_catalog::{CatalogInvalidation, DatabaseMeta, NodeLease};
+use anydb_catalog::{CatalogInvalidation, NodeLease};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::GcRun;
 use anydb_pg_proto::PgResult;
@@ -31,7 +31,6 @@ use anydb_plugin_core::PluginSet;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_spi_type::EngineId;
-use anydb_tenant::TenantMeta;
 use anydb_usage::{KvUsageStore, UsageCollector, channel_pair};
 use hio::{
   spawn_local,
@@ -55,7 +54,6 @@ pub use topology::{
 use crate::{
   AnyDbConfig, Error, Result,
   cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, advance_gc, coalesce_batch_invalidation_li},
-  engine::PgRoleRecord,
 };
 
 /// One pinned core of the instance.
@@ -118,7 +116,7 @@ pub struct TopologyRuntime<'a, Boot> {
 }
 
 use crate::{
-  auth::{PgOrgAuth, auth_diag, session_identity},
+  auth::{PgOrgAuth, auth_diag},
   engine::{EngineCtx, NodeCoreSlot, RuntimeInvalidation},
   sql::{pinned, util::unix_now_ms},
 };

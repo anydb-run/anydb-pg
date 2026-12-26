@@ -7,7 +7,7 @@ use std::{error, rc::Rc};
 use anydb_base::{ColId, OrgId, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{FIRST_NORMAL_TXID, SYS_META_OBJ, TableMeta, handle_col, table_range};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{KeyRange as SpiKeyRange, KvErr, KvStore};
 use anydb_store::TableStore;
@@ -43,7 +43,10 @@ async fn new_session_on(
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok((metric, engine.clone(), EmbedSqlSession::new(engine, auth)))
 }
 
@@ -466,7 +469,10 @@ fn aborted_add_column_keeps_tombstone_and_never_reuses_col_id() -> TestResult {
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let auth = auth_lookup(org, database, role).identity.clone();
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(&mut session, "CREATE TABLE tomb_t (id int PRIMARY KEY)").await?;

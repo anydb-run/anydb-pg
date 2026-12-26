@@ -7,7 +7,7 @@ use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_type::{KeyspaceCodec, KeyspaceId};
@@ -77,11 +77,15 @@ fn database_invalidation_reloads_created_and_recreated_tables_on_sibling_core() 
 
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&core_a),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut sess_b = EmbedSqlSession::new(
       Rc::clone(&core_b),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     exec_rows(

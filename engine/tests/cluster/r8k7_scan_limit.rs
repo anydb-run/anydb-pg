@@ -36,7 +36,8 @@ fn assert_bounded(limit_li: &[u32], label: &str) {
 
 fn slot_row(org_id: u64, db_id: u64, idx: usize) -> (Vec<u8>, Vec<u8>) {
   let name = format!("slot_{idx:05}");
-  let mut slot = SlotState::new(&name, "pgoutput", 1_000 + idx as u64);
+  let mut slot =
+    SlotState::try_new(&name, "pgoutput", 1_000 + idx as u64).expect("valid slot state");
   slot.lease_owner = 7;
   slot.lease_until_ms = u64::MAX;
   (

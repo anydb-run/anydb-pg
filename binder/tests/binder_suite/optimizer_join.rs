@@ -1,21 +1,17 @@
-//! Pushdown metadata, RLS barriers, join ordering and runtime filters.
+//! Range pruning, RLS barriers, join ordering and runtime filters.
 
 use core::num::{NonZeroU32, NonZeroUsize};
 
-use anydb_base::{
-  ColId, KeyBound, KeyRange, OwnedDatum, RoleId, SQLSTATE_UNDEFINED_OBJECT, SqlType,
-};
-use anydb_expr::ExprNode;
+use anydb_base::{ColId, KeyBound, KeyRange, RoleId, SQLSTATE_UNDEFINED_OBJECT, SqlType};
+use anydb_expr::{ExprNode, ParamValue};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   Error, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
   opt::{
-    AnalyzePlan, ColumnStat, JoinEdge, JoinKindPlan, LocalExec, PushdownSplitter, ReadStrategy,
-    RelStat, ReorderAlgorithm, ReplicaRead, RuntimeFilterKind, ScanPushdown, SplitterCtx,
-    StaleRead, literal_key_bytes, prune_scan, reorder,
+    AnalyzePlan, ColumnStat, JoinEdge, JoinKindPlan, RelStat, ReorderAlgorithm, RuntimeFilterKind,
+    keyrange::prune_scan_with_params, literal_key_bytes, prune_scan, reorder,
   },
 };
-use anydb_sql_dialect::PgDialect;
 use equi_depth::Histogram;
 
 use crate::optimizer_support::{bind, ctx, filter_pred, first_node, plain_schema};
@@ -41,65 +37,6 @@ fn find_literal(
     }
   }
   None
-}
-
-#[test]
-fn joins_never_reach_the_coprocessor() -> Result<(), Error> {
-  let schema = plain_schema()?;
-  let plan = bind(
-    &schema,
-    "SELECT p.id FROM plain p JOIN plain q ON p.id = q.id",
-  )?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  assert!(split.has_join);
-  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. })));
-  assert!(split.has_local(|local| matches!(local, LocalExec::Join)));
-  Ok(())
-}
-
-#[test]
-fn cop_cache_forbids_store_batch() {
-  let strategy = ReadStrategy::cop_cache().with_store_batch(true);
-  assert!(strategy.is_cop_cache());
-  assert!(!strategy.is_store_batch());
-  assert!(strategy.is_consistent());
-
-  let strategy = ReadStrategy::cop_cache()
-    .with_replica_read(ReplicaRead::LeaderAndFollower)
-    .with_stale_read(StaleRead::MaxTs);
-  assert_eq!(strategy.replica_read, ReplicaRead::LeaderAndFollower);
-  assert_eq!(strategy.stale_read, StaleRead::MaxTs);
-}
-
-#[test]
-fn splitter_read_strategy_honors_cop_cache() -> Result<(), Error> {
-  let schema = plain_schema()?;
-  let plan = bind(&schema, "SELECT id FROM plain")?;
-  let ctx = SplitterCtx {
-    cop_cache: true,
-    ..SplitterCtx::default()
-  };
-  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
-  assert!(split.read.is_cop_cache());
-  assert!(!split.read.is_store_batch());
-  Ok(())
-}
-
-#[test]
-fn pushdown_plan_populates_request_metadata() -> Result<(), Error> {
-  let schema = plain_schema()?;
-  let plan = bind(&schema, "SELECT id, score FROM plain")?;
-  let ctx = SplitterCtx {
-    busy_threshold_ms: 50,
-    rc_check_ts: true,
-    ..SplitterCtx::default()
-  };
-  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
-  assert_eq!(split.out_field_li, vec![SqlType::Int8, SqlType::Float8]);
-  assert_eq!(split.read.busy_threshold_ms, 50);
-  assert!(split.read.rc_check_ts);
-  Ok(())
 }
 
 #[test]
@@ -170,16 +107,19 @@ fn rls_scan_filter_is_kept_in_range_pruning() -> Result<(), Error> {
     RoleContext::role(RoleId::new(2)),
     "SELECT id FROM docs",
   )?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let scan = first_node(&plan, |node| matches!(node, PlanNode::Scan(_)))
+    .and_then(|node| match node {
+      PlanNode::Scan(scan) => Some(scan.clone()),
+      _ => None,
+    })
+    .ok_or(Error::InvalidPlan("missing scan"))?;
+  let pruned = prune_scan(
+    &plan.as_ref(),
+    scan.filter,
+    scan.key_slot.unwrap_or_default(),
+  )?;
   assert!(
-    split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })),
-    "exec={:?} local={:?}",
-    split.exec_li,
-    split.local_li
-  );
-  assert!(
-    split
+    pruned
       .range_li
       .iter()
       .any(|range| matches!(range.begin, KeyBound::Included(_))),
@@ -201,48 +141,28 @@ fn non_leakproof_user_filter_stays_above_the_rls_barrier() -> Result<(), Error> 
     RoleContext::role(RoleId::new(2)),
     "SELECT id FROM docs WHERE id + 1 > 5",
   )?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  let scan = first_node(&plan, |node| matches!(node, PlanNode::Scan(_)))
+    .and_then(|node| match node {
+      PlanNode::Scan(scan) => Some(scan.clone()),
+      _ => None,
+    })
+    .ok_or(Error::InvalidPlan("missing scan"))?;
+  let pruned = prune_scan(
+    &plan.as_ref(),
+    scan.filter,
+    scan.key_slot.unwrap_or_default(),
+  )?;
   assert!(
-    split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })),
+    pruned
+      .range_li
+      .iter()
+      .any(|range| matches!(range.begin, KeyBound::Included(_))),
     "the leakproof policy predicate may still prune"
   );
   assert!(
-    split.has_local(|local| matches!(local, LocalExec::LocalFilter { .. })),
-    "the non-leakproof arithmetic predicate must stay local: exec={:?} local={:?}",
-    split.exec_li,
-    split.local_li
+    filter_pred(&plan, plan.root()).is_some(),
+    "the user predicate must remain above the RLS scan"
   );
-  Ok(())
-}
-
-#[test]
-fn float_guard_and_local_filter_block_limit_pushdown() -> Result<(), Error> {
-  let schema = plain_schema()?;
-  let plan = bind(&schema, "SELECT id FROM plain WHERE score > 1.0 LIMIT 5")?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  assert!(split.has_local(|local| matches!(local, LocalExec::LocalFilter { .. })));
-  assert!(split.has_local(|local| matches!(local, LocalExec::Limit)));
-  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
-  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::Limit { .. })));
-  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. })));
-  Ok(())
-}
-
-#[test]
-fn join_is_a_pipeline_barrier() -> Result<(), Error> {
-  let schema = plain_schema()?;
-  let plan = bind(
-    &schema,
-    "SELECT p.id FROM plain p JOIN plain q ON p.id = q.id WHERE p.id > 1 LIMIT 3",
-  )?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  assert!(split.has_join);
-  assert!(split.exec_li.is_empty(), "no operator may cross a join");
-  assert!(split.has_local(|local| matches!(local, LocalExec::Join)));
-  assert!(split.has_local(|local| matches!(local, LocalExec::Limit)));
   Ok(())
 }
 
@@ -258,7 +178,7 @@ fn memcomparable_ranges_order_numerically() -> Result<(), Error> {
       _ => None,
     })
     .ok_or(Error::InvalidPlan("missing scan"))?;
-  let key_slot = scan.key_slot.unwrap_or(0);
+  let key_slot = scan.key_slot.unwrap_or_default();
   let pruned = prune_scan(&reference, Some(pred), key_slot)?;
   let range = pruned
     .range_li
@@ -279,83 +199,6 @@ fn memcomparable_ranges_order_numerically() -> Result<(), Error> {
   assert!(low < high, "memcomparable encoding must order 5 before 10");
   assert_eq!(range.begin, KeyBound::Included(low));
   assert_eq!(range.end, KeyBound::Excluded(high));
-  Ok(())
-}
-#[test]
-fn static_in_list_emits_runtime_filter() -> Result<(), Error> {
-  let schema = plain_schema()?;
-  let value_li: Vec<String> = (1..=128).map(|value| value.to_string()).collect();
-  let sql = format!("SELECT id FROM plain WHERE id IN ({})", value_li.join(","));
-  let plan = bind(&schema, &sql)?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  let hint = split
-    .runtime_filter
-    .ok_or(Error::InvalidPlan("missing runtime filter"))?;
-  assert_eq!(hint.kind, RuntimeFilterKind::StaticIn);
-  assert!(hint.is_enabled());
-  assert!(hint.build_row_cnt >= 128);
-  Ok(())
-}
-
-#[test]
-fn runtime_filter_disabled_for_null_and_not_in() -> Result<(), Error> {
-  let schema = plain_schema()?;
-  let mut value_li: Vec<String> = (1..=128).map(|value| value.to_string()).collect();
-  value_li.push(String::from("NULL"));
-  let sql = format!("SELECT id FROM plain WHERE id IN ({})", value_li.join(","));
-  let plan = bind(&schema, &sql)?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  assert!(split.runtime_filter.is_none());
-
-  let value_li: Vec<String> = (1..=128).map(|value| value.to_string()).collect();
-  let sql = format!(
-    "SELECT id FROM plain WHERE id NOT IN ({})",
-    value_li.join(",")
-  );
-  let plan = bind(&schema, &sql)?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  assert!(split.runtime_filter.is_none());
-  Ok(())
-}
-
-#[test]
-fn runtime_filter_disabled_for_non_binary_collation() -> Result<(), Error> {
-  let schema = plain_schema()?;
-  let value_li: Vec<String> = (1..=128).map(|value| format!("'name{value}'")).collect();
-  let sql = format!(
-    "SELECT id FROM plain WHERE name IN ({})",
-    value_li.join(",")
-  );
-  let plan = bind(&schema, &sql)?;
-  let ctx = SplitterCtx {
-    collation_is_binary: false,
-    ..SplitterCtx::default()
-  };
-  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
-  assert!(split.runtime_filter.is_none());
-  Ok(())
-}
-
-#[test]
-fn vector_desc_is_not_pushed() -> Result<(), Error> {
-  let schema = plain_schema()?;
-  let plan = bind(
-    &schema,
-    "SELECT id FROM plain ORDER BY emb <-> $1 DESC LIMIT 5",
-  )?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  assert!(!split.has_exec(|exec| matches!(
-    exec,
-    ScanPushdown::TopN {
-      vector_metric: Some(_),
-      ..
-    }
-  )));
-  assert!(split.has_local(|local| matches!(local, LocalExec::Sort)));
   Ok(())
 }
 
@@ -406,21 +249,28 @@ fn auto_parameterized_pk_prefix_prunes_with_runtime_value() -> Result<(), Error>
     "CREATE TABLE l (o int8 NOT NULL, ln int8 NOT NULL, v int8, PRIMARY KEY (o, ln));",
   )?;
   let plan = bind(&schema, "SELECT count(*) FROM l WHERE o = $1")?;
-  let split =
-    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
-  assert_eq!(split.range_li.len(), 1);
-  assert_eq!(split.range_li[0], KeyRange::all());
+  let pred = filter_pred(&plan, plan.root()).ok_or(Error::InvalidPlan("missing filter"))?;
+  let scan = first_node(&plan, |node| matches!(node, PlanNode::Scan(_)))
+    .and_then(|node| match node {
+      PlanNode::Scan(scan) => Some(scan.clone()),
+      _ => None,
+    })
+    .ok_or(Error::InvalidPlan("missing scan"))?;
+  let key_slot = scan.key_slot.unwrap_or_default();
+  let reference = plan.as_ref();
 
-  let split = PushdownSplitter::<PgDialect>::new(
-    plan.as_ref(),
-    SplitterCtx {
-      param_value_li: vec![OwnedDatum::Int8(1)],
-      ..SplitterCtx::default()
-    },
-  )
-  .split(plan.root())?;
-  assert_eq!(split.range_li.len(), 1);
-  let range = &split.range_li[0];
+  let unpruned = prune_scan_with_params(&reference, Some(pred), key_slot, &[None])?;
+  assert_eq!(unpruned.range_li.len(), 1);
+  assert_eq!(unpruned.range_li[0], KeyRange::all());
+
+  let pruned = prune_scan_with_params(
+    &reference,
+    Some(pred),
+    key_slot,
+    &[Some(ParamValue::Int(1))],
+  )?;
+  assert_eq!(pruned.range_li.len(), 1);
+  let range = &pruned.range_li[0];
   assert_ne!(*range, KeyRange::all());
   assert!(range.begin.as_key().is_some_and(|key| key.ends_with(&[1])));
   assert!(range.end.as_key().is_some_and(|key| key.ends_with(&[2])));

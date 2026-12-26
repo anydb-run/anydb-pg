@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, PgDiag, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_sysview::SequenceState;
 use anydb_spi_kv::KvErr;
@@ -39,7 +39,10 @@ async fn new_session() -> Result<
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok((metric, engine.clone(), EmbedSqlSession::new(engine, auth)))
 }
 

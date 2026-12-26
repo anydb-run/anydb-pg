@@ -54,7 +54,10 @@ async fn session_with(
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);
   Ok((engine, session))
 }

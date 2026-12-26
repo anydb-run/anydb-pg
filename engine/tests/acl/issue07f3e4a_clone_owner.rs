@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, RoleId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all};
 
@@ -50,7 +50,9 @@ fn clone_preserves_owner_and_table_acl() -> TestResult {
       .map_err(|e| e.to_string())?;
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), tpl.clone(), admin_role.clone()).identity,
+      try_auth_lookup(org.clone(), tpl.clone(), admin_role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(
       &mut admin,
@@ -77,7 +79,9 @@ fn clone_preserves_owner_and_table_acl() -> TestResult {
 
     let mut clone_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), site0, admin_role.clone()).identity,
+      try_auth_lookup(org.clone(), site0, admin_role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(&mut clone_sess, "CREATE DATABASE dst_own TEMPLATE tpl_own").await?;
     let dst = engine
@@ -91,7 +95,9 @@ fn clone_preserves_owner_and_table_acl() -> TestResult {
       .ok_or("missing cloned dst_own")?;
     let mut dst_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), dst.clone(), admin_role).identity,
+      try_auth_lookup(org.clone(), dst.clone(), admin_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     let dst_owner = owner_pair(&engine, OrgId::new(org.tenant_id), dst.db_id)?;

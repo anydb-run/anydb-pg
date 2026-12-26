@@ -1,7 +1,6 @@
 //! Non-routine, non-database object `GRANT` / `REVOKE` resolution and persistence.
 
-use anydb_base::{DatabaseId, RoleId, TableId, WireReader, WireWriter};
-use anydb_catalog::MetaObject;
+use anydb_base::{DatabaseId, RoleId, TableId};
 use anydb_pg_parser::{GrantFamily, GrantObject, GrantStmt};
 use anydb_spi_kv::KvStore;
 
@@ -11,25 +10,25 @@ pub(super) use super::acl_check::{
 };
 use super::{
   acl_owner::{
-    ACL_SCHEMA_ID, AclWriteSpec, AclWriteTarget, EXT_TAG_OBJ_ACL, EXT_TAG_TABLE_ACL_V2,
-    PAYLOAD_VER, PRIV_TYPE_USAGE_DEFAULT, PendingAclWrite, build_acl_delta_li, collect_name_li,
-    commit_acl_batch, parse_seq_priv_bits, parse_type_priv_bits,
+    PRIV_TYPE_USAGE_DEFAULT, build_acl_delta_li, collect_name_li, commit_acl_batch,
+    parse_seq_priv_bits, parse_type_priv_bits,
   },
   context::{DdlCtx, node_id_part_li, resolve_object_schema},
   default_acl::parse_table_priv_bits,
   prelude::*,
 };
 use crate::{
-  engine,
+  catalog_store::{AclWriteSpec, AclWriteTarget},
   engine::{
     ObjAclKind, ObjAclTarget, OrgId, PRIV_SCHEMA_ALL, PRIV_SCHEMA_CREATE, PRIV_SCHEMA_USAGE,
-    PUBLIC_ROLE_ID, TableAclDelta, TableAclGrant, TableAclUpdate,
+    PUBLIC_ROLE_ID, TableAclGrant, TableAclUpdate,
   },
 };
 
 enum GrantTarget {
   Table {
     table_id: TableId,
+    priv_bits: u16,
     match_any_grantor: bool,
   },
   Obj {
@@ -80,9 +79,9 @@ impl<'a, B: KvStore + Clone + 'static> TargetCtx<'a, B> {
     }
   }
 
-  fn effective_owner(&self, kind: ObjAclKind, obj_id: u64, sid: SchemaId) -> RoleId {
+  fn effective_owner(&self, kind: ObjAclKind, obj_id: u64, sid: SchemaId) -> PgResult<RoleId> {
     effective_obj_owner(self.engine, self.org_id, self.db_id, kind, obj_id, sid)
-      .unwrap_or(RoleId::new(0))
+      .ok_or_else(|| internal("missing catalog object owner metadata"))
   }
 
   fn table(&self, tid: TableId, owner: RoleId, bits: u16, name: &str) -> PgResult<GrantTarget> {
@@ -97,6 +96,7 @@ impl<'a, B: KvStore + Clone + 'static> TargetCtx<'a, B> {
     let match_any_grantor = authorize_grant(self.engine, self.auth, self.caller_role_li, &check)?;
     Ok(GrantTarget::Table {
       table_id: tid,
+      priv_bits: bits,
       match_any_grantor,
     })
   }
@@ -127,7 +127,7 @@ impl<'a, B: KvStore + Clone + 'static> TargetCtx<'a, B> {
   }
 
   fn seq(&self, oid: u64, sid: SchemaId, bits: u16, name: &str) -> PgResult<GrantTarget> {
-    let owner = self.effective_owner(ObjAclKind::Sequence, oid, sid);
+    let owner = self.effective_owner(ObjAclKind::Sequence, oid, sid)?;
     self.obj(ObjTargetReq {
       kind: ObjAclKind::Sequence,
       obj_id: oid,
@@ -141,7 +141,7 @@ impl<'a, B: KvStore + Clone + 'static> TargetCtx<'a, B> {
   }
 
   fn view(&self, vid: u64, sid: SchemaId, bits: u16, name: &str) -> PgResult<GrantTarget> {
-    let owner = self.effective_owner(ObjAclKind::View, vid, sid);
+    let owner = self.effective_owner(ObjAclKind::View, vid, sid)?;
     self.obj(ObjTargetReq {
       kind: ObjAclKind::View,
       obj_id: vid,
@@ -164,13 +164,38 @@ struct GrantAuthCheck<'a> {
   is_table_msg: bool,
 }
 
+struct RelPrivCache<'a> {
+  priv_li: &'a [String],
+  table_bits: Option<u16>,
+  seq_bits: Option<u16>,
+}
+
+impl<'a> RelPrivCache<'a> {
+  fn table(&mut self) -> PgResult<u16> {
+    if let Some(bits) = self.table_bits {
+      return Ok(bits);
+    }
+    let bits = parse_table_priv_bits(self.priv_li)?;
+    self.table_bits = Some(bits);
+    Ok(bits)
+  }
+
+  fn seq(&mut self) -> PgResult<u16> {
+    if let Some(bits) = self.seq_bits {
+      return Ok(bits);
+    }
+    let bits = parse_seq_priv_bits(self.priv_li)?;
+    self.seq_bits = Some(bits);
+    Ok(bits)
+  }
+}
+
 struct RelationLookup<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   search_li: &'a [String],
   part_li: &'a [String],
   name: &'a str,
-  priv_li: &'a [String],
   is_revoke: bool,
   caller_role_li: &'a [RoleId],
   allow_sequence_fallback: bool,
@@ -216,7 +241,9 @@ pub(super) async fn exec_non_routine_object_grant<B: KvStore + Clone + 'static>(
   if !grantee_id_li.is_empty() {
     spec_li.reserve(target_li.len());
     for target in target_li {
-      if let Some(spec) = build_target_write_spec(ctx, grant, grantee_id_li, priv_li, target)? {
+      if let Some(spec) =
+        build_target_write_spec(ctx, grant, grantee_id_li, &caller_role_li, target)
+      {
         spec_li.push(spec);
       }
     }
@@ -296,12 +323,29 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
     return Ok(target_li);
   }
 
+  let fixed_bits = match grant.object {
+    Some(GrantObject::Schema) => Some(parse_schema_priv_bits(priv_li)?),
+    Some(GrantObject::Sequence) => Some(parse_seq_priv_bits(priv_li)?),
+    Some(GrantObject::Type | GrantObject::Domain) => Some(parse_type_priv_bits(priv_li)?),
+    Some(GrantObject::Table) => Some(parse_table_priv_bits(priv_li)?),
+    _ => None,
+  };
+  let mut rel_privs = RelPrivCache {
+    priv_li,
+    table_bits: (grant.object == Some(GrantObject::Table))
+      .then_some(fixed_bits)
+      .flatten(),
+    seq_bits: None,
+  };
+
   for &id in arena.list_slice(grant.object_li) {
     let part_li = node_id_part_li(arena, id);
-    let name = part_li.last().map(String::as_str).unwrap_or_default();
+    let name = part_li.last().map_or("", String::as_str);
     match grant.object {
       Some(GrantObject::Schema) => {
-        let priv_bits = parse_schema_priv_bits(priv_li)?;
+        let Some(priv_bits) = fixed_bits else {
+          continue;
+        };
         let schema = engine
           .catalog
           .dir
@@ -326,7 +370,9 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
         })?);
       }
       Some(GrantObject::Sequence) => {
-        let priv_bits = parse_seq_priv_bits(priv_li)?;
+        let Some(priv_bits) = fixed_bits else {
+          continue;
+        };
         let seq = resolve_object_schema(engine, auth, &part_li, search_li, |sid, sname| {
           engine
             .catalog
@@ -357,7 +403,9 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
         )?);
       }
       Some(GrantObject::Type | GrantObject::Domain) => {
-        let priv_bits = parse_type_priv_bits(priv_li)?;
+        let Some(priv_bits) = fixed_bits else {
+          continue;
+        };
         let enum_meta = resolve_object_schema(engine, auth, &part_li, search_li, |sid, ename| {
           engine
             .catalog
@@ -381,7 +429,7 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
           )
         })?;
         let oid = u64::from(enum_meta.pg_oid);
-        let owner = tctx.effective_owner(ObjAclKind::Type, oid, enum_meta.schema_id);
+        let owner = tctx.effective_owner(ObjAclKind::Type, oid, enum_meta.schema_id)?;
         target_li.push(tctx.obj(ObjTargetReq {
           kind: ObjAclKind::Type,
           obj_id: oid,
@@ -394,30 +442,34 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
         })?);
       }
       Some(GrantObject::Table) => {
-        target_li.push(resolve_relation_target(&RelationLookup {
-          engine,
-          auth,
-          search_li,
-          part_li: &part_li,
-          name,
-          priv_li,
-          is_revoke: grant.revoke,
-          caller_role_li,
-          allow_sequence_fallback: false,
-        })?);
+        target_li.push(resolve_relation_target(
+          &RelationLookup {
+            engine,
+            auth,
+            search_li,
+            part_li: &part_li,
+            name,
+            is_revoke: grant.revoke,
+            caller_role_li,
+            allow_sequence_fallback: false,
+          },
+          &mut rel_privs,
+        )?);
       }
       Some(GrantObject::Generic) if grant.all_in_schema.is_none() => {
-        target_li.push(resolve_relation_target(&RelationLookup {
-          engine,
-          auth,
-          search_li,
-          part_li: &part_li,
-          name,
-          priv_li,
-          is_revoke: grant.revoke,
-          caller_role_li,
-          allow_sequence_fallback: true,
-        })?);
+        target_li.push(resolve_relation_target(
+          &RelationLookup {
+            engine,
+            auth,
+            search_li,
+            part_li: &part_li,
+            name,
+            is_revoke: grant.revoke,
+            caller_role_li,
+            allow_sequence_fallback: true,
+          },
+          &mut rel_privs,
+        )?);
       }
       _ => {}
     }
@@ -427,6 +479,7 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
 
 fn resolve_relation_target<B: KvStore + Clone + 'static>(
   req: &RelationLookup<'_, B>,
+  privs: &mut RelPrivCache<'_>,
 ) -> PgResult<GrantTarget> {
   let engine = req.engine;
   let auth = req.auth;
@@ -455,7 +508,7 @@ fn resolve_relation_target<B: KvStore + Clone + 'static>(
       .borrow()
       .table_in(org_id, db_id, sid, &tname)
   {
-    let priv_bits = parse_table_priv_bits(req.priv_li)?;
+    let priv_bits = privs.table()?;
     return tctx.table(embed.meta.table_id, embed.meta.owner, priv_bits, req.name);
   }
   if let Some((sid, vname)) =
@@ -474,7 +527,7 @@ fn resolve_relation_target<B: KvStore + Clone + 'static>(
       .view_in(org_id, db_id, sid, &vname)
       .cloned()
   {
-    let priv_bits = parse_table_priv_bits(req.priv_li)?;
+    let priv_bits = privs.table()?;
     return tctx.view(
       u64::from(view.meta.view_id),
       view.meta.schema_id,
@@ -499,7 +552,7 @@ fn resolve_relation_target<B: KvStore + Clone + 'static>(
       .sequence_in(org_id, db_id, sid, &sname)
       .cloned()
   {
-    let priv_bits = parse_seq_priv_bits(req.priv_li)?;
+    let priv_bits = privs.seq()?;
     return tctx.seq(
       u64::from(seq.meta.pg_oid.get()),
       seq.meta.schema_id,
@@ -517,21 +570,20 @@ fn build_target_write_spec<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   grant: &GrantStmt,
   grantee_id_li: &[RoleId],
-  priv_li: &[String],
+  caller_role_li: &[RoleId],
   target: GrantTarget,
-) -> PgResult<Option<AclWriteSpec>> {
+) -> Option<AclWriteSpec> {
   let org_id = OrgId::new(ctx.auth.tenant_id.get());
   let db_id = DatabaseId::new(ctx.auth.db_id.get());
-  let grantor = engine::RoleId::new(ctx.auth.principal_id.get());
-  let (priv_bits, match_any, seed_owner, keep_empty, write_target) = match target {
+  let (priv_bits, match_any, seed_owner, write_target) = match target {
     GrantTarget::Table {
       table_id,
+      priv_bits,
       match_any_grantor,
     } => (
-      parse_table_priv_bits(priv_li)?,
+      priv_bits,
       match_any_grantor,
       None,
-      false,
       AclWriteTarget::Table {
         org_id,
         db_id,
@@ -550,7 +602,6 @@ fn build_target_write_spec<B: KvStore + Clone + 'static>(
       priv_bits,
       match_any_grantor,
       (seed_public_bit != 0).then_some((seed_public_bit, owner)),
-      keep_empty,
       AclWriteTarget::Obj {
         target: ObjAclTarget {
           org_id,
@@ -562,11 +613,10 @@ fn build_target_write_spec<B: KvStore + Clone + 'static>(
       },
     ),
   };
-  let _ = keep_empty;
   if priv_bits == 0 {
-    return Ok(None);
+    return None;
   }
-  let delta_li = build_acl_delta_li(grantee_id_li, grantor, priv_bits, grant, match_any);
+  let delta_li = build_acl_delta_li(grantee_id_li, caller_role_li, priv_bits, grant, match_any);
   let update = match seed_owner {
     Some((seed_public_bit, owner)) => TableAclUpdate::SeedAndDelta {
       seed_li: vec![TableAclGrant {
@@ -579,10 +629,10 @@ fn build_target_write_spec<B: KvStore + Clone + 'static>(
     },
     None => TableAclUpdate::DeltaList(delta_li),
   };
-  Ok(Some(AclWriteSpec {
+  Some(AclWriteSpec {
     target: write_target,
     update,
-  }))
+  })
 }
 
 fn authorize_grant<B: KvStore + Clone + 'static>(
@@ -640,145 +690,4 @@ fn parse_schema_priv_bits(priv_li: &[String]) -> PgResult<u16> {
     "create" => Some(PRIV_SCHEMA_CREATE),
     _ => None,
   })
-}
-
-pub(super) fn apply_acl_update(
-  mut grant_li: Vec<TableAclGrant>,
-  missing_row: bool,
-  update: &TableAclUpdate,
-) -> Vec<TableAclGrant> {
-  match update {
-    TableAclUpdate::Full(replace_li) => grant_li.clone_from(replace_li),
-    TableAclUpdate::DeltaList(delta_li) => apply_grant_delta_li(&mut grant_li, delta_li),
-    TableAclUpdate::SeedAndDelta { seed_li, delta_li } => {
-      if missing_row {
-        grant_li.clone_from(seed_li);
-      }
-      apply_grant_delta_li(&mut grant_li, delta_li);
-    }
-  }
-  grant_li
-}
-
-fn apply_grant_delta_li(grant_li: &mut Vec<TableAclGrant>, delta_li: &[TableAclDelta]) {
-  for delta in delta_li {
-    if delta.revoke_bits != 0 || delta.revoke_grant_option_bits != 0 {
-      for stored in grant_li.iter_mut() {
-        if stored.role_id == delta.role_id
-          && (delta.match_any_grantor || stored.grantor == delta.grantor)
-        {
-          stored.bits &= !delta.revoke_bits;
-          stored.grant_option_bits =
-            (stored.grant_option_bits & !delta.revoke_grant_option_bits) & stored.bits;
-        }
-      }
-    }
-    if delta.grant_bits != 0 {
-      match grant_li
-        .iter_mut()
-        .find(|stored| stored.role_id == delta.role_id && stored.grantor == delta.grantor)
-      {
-        Some(stored) => {
-          stored.bits |= delta.grant_bits;
-          stored.grant_option_bits |= delta.grant_option_bits & delta.grant_bits;
-        }
-        None => grant_li.push(TableAclGrant {
-          role_id: delta.role_id,
-          bits: delta.grant_bits,
-          grant_option_bits: delta.grant_option_bits & delta.grant_bits,
-          grantor: delta.grantor,
-        }),
-      }
-    }
-  }
-  grant_li.retain(|grant| grant.bits != 0);
-}
-
-pub(super) fn decode_acl_meta(target: AclWriteTarget, raw: &[u8]) -> PgResult<Vec<TableAclGrant>> {
-  let obj = MetaObject::decode(raw).map_err(|err| engine_diag(err.into()))?;
-  let mut r = WireReader::new(&obj.payload);
-  if r.u8().map_err(store_diag)? != PAYLOAD_VER {
-    return Err(internal("unsupported catalog ACL payload version"));
-  }
-  let tag = r.u8().map_err(store_diag)?;
-  match target {
-    AclWriteTarget::Table { table_id, .. } => {
-      if tag != EXT_TAG_TABLE_ACL_V2 || r.u64().map_err(store_diag)? != table_id.get() {
-        return Err(internal("unexpected catalog table ACL payload"));
-      }
-    }
-    AclWriteTarget::Obj { target, .. } => {
-      if tag != EXT_TAG_OBJ_ACL
-        || ObjAclKind::from_tag(r.u8().map_err(store_diag)?) != Some(target.kind)
-        || r.u64().map_err(store_diag)? != target.obj_id
-      {
-        return Err(internal("unexpected catalog object ACL payload"));
-      }
-    }
-  }
-  let grant_cnt = usize::try_from(r.u32().map_err(store_diag)?).map_err(store_diag)?;
-  if grant_cnt > r.remaining() / 24 {
-    return Err(internal("corrupt catalog ACL grant count"));
-  }
-  let mut grant_li = Vec::with_capacity(grant_cnt);
-  for _ in 0..grant_cnt {
-    let role_id = RoleId::new(r.u64().map_err(store_diag)?);
-    let bits = u16::try_from(r.u32().map_err(store_diag)?).map_err(store_diag)?;
-    let grant_option_bits = u16::try_from(r.u32().map_err(store_diag)?).map_err(store_diag)? & bits;
-    let grantor = RoleId::new(r.u64().map_err(store_diag)?);
-    grant_li.push(TableAclGrant {
-      role_id,
-      bits,
-      grant_option_bits,
-      grantor,
-    });
-  }
-  if r.remaining() != 0 {
-    return Err(internal("trailing bytes in catalog ACL payload"));
-  }
-  Ok(grant_li)
-}
-
-pub(super) fn encode_acl_meta(
-  item: &PendingAclWrite,
-  grant_li: &[TableAclGrant],
-) -> PgResult<Option<Vec<u8>>> {
-  let (org_id, keep_empty) = match item.target {
-    AclWriteTarget::Table { org_id, .. } => (org_id, false),
-    AclWriteTarget::Obj { target, keep_empty } => (target.org_id, keep_empty),
-  };
-  if grant_li.is_empty() && !keep_empty {
-    return Ok(None);
-  }
-  let mut w = WireWriter::with_capacity(24 + grant_li.len() * 24);
-  w.u8(PAYLOAD_VER);
-  match item.target {
-    AclWriteTarget::Table { table_id, .. } => {
-      w.u8(EXT_TAG_TABLE_ACL_V2);
-      w.u64(table_id.get());
-    }
-    AclWriteTarget::Obj { target, .. } => {
-      w.u8(EXT_TAG_OBJ_ACL);
-      w.u8(target.kind.tag());
-      w.u64(target.obj_id);
-    }
-  }
-  w.u32(u32::try_from(grant_li.len()).map_err(store_diag)?);
-  for grant in grant_li {
-    w.u64(grant.role_id.get());
-    w.u32(u32::from(grant.bits));
-    w.u32(u32::from(grant.grant_option_bits));
-    w.u64(grant.grantor.get());
-  }
-  let obj = MetaObject {
-    org_id,
-    db_id: item.scope_db,
-    schema_id: ACL_SCHEMA_ID,
-    object_id: item.object_id,
-    name: LocalHipStr::from(item.name.as_str()),
-    pg_oid: 0,
-    version: 1,
-    payload: w.buf,
-  };
-  Ok(Some(obj.encode().map_err(|err| engine_diag(err.into()))?))
 }

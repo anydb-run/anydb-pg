@@ -12,7 +12,7 @@ use std::{error, rc::Rc};
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, QueryOutcome, SessionHandle, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, QueryOutcome, SessionHandle, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use hio::MockRuntime;
@@ -371,8 +371,8 @@ fn rv39_01_in_txn_index_and_gin_isolated_across_sessions_and_preserve_concurrent
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let id_a = auth_lookup(org.clone(), database.clone(), role.clone()).identity;
-    let id_b = auth_lookup(org, database, role).identity;
+    let id_a = try_auth_lookup(org.clone(), database.clone(), role.clone()).expect("auth lookup requires non-zero tenant and role ids").identity;
+    let id_b = try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut session_a = EmbedSqlSession::new(Rc::clone(&engine), id_a);
     let mut session_b = EmbedSqlSession::new(Rc::clone(&engine), id_b);
 
@@ -495,8 +495,8 @@ fn rv39_01_savepoint_and_commit_bump_catalog_epoch_once() -> TestResult {
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let id_a = auth_lookup(org.clone(), database.clone(), role.clone()).identity;
-    let id_b = auth_lookup(org, database, role).identity;
+    let id_a = try_auth_lookup(org.clone(), database.clone(), role.clone()).expect("auth lookup requires non-zero tenant and role ids").identity;
+    let id_b = try_auth_lookup(org, database, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut session_a = EmbedSqlSession::new(Rc::clone(&engine), id_a);
     let mut session_b = EmbedSqlSession::new(Rc::clone(&engine), id_b);
 

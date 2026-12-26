@@ -223,16 +223,16 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
         CommitPhase::TableLock,
       ]
     );
-    // One pessimistic row lock plus one shared `table_ddl_fence_key` lock on
-    // each of the two data-commit attempts (3 total); the table lock is durable.
-    assert_eq!(metric.lock_req_cnt.get() - lock_call_before, 3);
+    // One pessimistic row lock for the retried commit and zero
+    // `table_ddl_fence_key` reads or locks under `SchemaValidator`.
+    assert_eq!(metric.lock_req_cnt.get() - lock_call_before, 1);
     let ddl_fence_get_after = metric
       .get_key_li
       .borrow()
       .iter()
       .filter(|key| key.len() == 12 && key.starts_with(b"t") && key.ends_with(b"_s\x01"))
       .count();
-    assert_eq!(ddl_fence_get_after - ddl_fence_get_before, 2);
+    assert_eq!(ddl_fence_get_after - ddl_fence_get_before, 0);
 
     let row = sql(
       session

@@ -13,7 +13,7 @@ use anydb_mock_kv::spi::MockKvCluster;
 #[cfg(feature = "cron")]
 use anydb_pg_engine::sql::cron::{StoredCronRun, record_cron_run};
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::try_auth_lookup,
   engine::PgRoleRecord,
 };
 #[cfg(feature = "cron")]
@@ -92,7 +92,9 @@ async fn setup_probe(
     .await?;
   let sess = EmbedSqlSession::new(
     Rc::clone(&handle),
-    auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+    try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
   );
   Ok((probe, metric, instance, handle, (org, db, role), sess))
 }
@@ -102,7 +104,7 @@ fn link_hstore_requires_trgm(
   org: &TenantMeta,
   db: &DatabaseMeta,
 ) -> TestResult {
-  let scope = engine.plugin_scope(OrgId::new(org.tenant_id), db.db_id);
+  let scope = engine.try_plugin_scope(OrgId::new(org.tenant_id), db.db_id)?;
   let mut reg = engine.probe().plugin_reg.borrow_mut();
   let existing = reg
     .installed_in(scope, "hstore")
@@ -138,7 +140,7 @@ fn r2l9_01_cascade_drop_rollback_lifo_order() -> TestResult {
       .map_err(diag_str)?;
     exec(&mut sess, "ROLLBACK;").await.map_err(diag_str)?;
 
-    let scope = engine.plugin_scope(OrgId::new(org.tenant_id), db.db_id);
+    let scope = engine.try_plugin_scope(OrgId::new(org.tenant_id), db.db_id)?;
     {
       let reg = engine.probe().plugin_reg.borrow();
       assert!(reg.is_installed_in(scope, "pg_trgm"));
@@ -153,7 +155,12 @@ fn r2l9_01_cascade_drop_rollback_lifo_order() -> TestResult {
       .expect_err("dependent hstore restored in LIFO order must block non-CASCADE drop");
     assert_eq!(no_cascade_err.sqlstate, "2BP01");
 
-    let mut fresh = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut fresh = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let sim = exec(&mut fresh, "SELECT similarity('abc', 'abd') > 0;")
       .await
       .map_err(diag_str)?;
@@ -192,14 +199,19 @@ fn r2l9_01_implicit_cascade_drop_failure_no_split_brain() -> TestResult {
       .expect_err("injected commit failure must abort DROP EXTENSION CASCADE");
     assert!(!err.sqlstate.is_empty());
 
-    let scope = engine.plugin_scope(OrgId::new(org.tenant_id), db.db_id);
+    let scope = engine.try_plugin_scope(OrgId::new(org.tenant_id), db.db_id)?;
     {
       let reg = engine.probe().plugin_reg.borrow();
       assert!(reg.is_installed_in(scope, "pg_trgm"));
       assert!(reg.is_installed_in(scope, "hstore"));
     }
 
-    let mut fresh = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut fresh = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let rows = exec(
       &mut fresh,
       "SELECT extname FROM pg_extension WHERE extname IN ('pg_trgm', 'hstore') ORDER BY extname;",
@@ -249,7 +261,7 @@ fn r2l9_01_alter_extension_update_failure_preserves_version_and_snapshot() -> Te
       .expect_err("injected get failure during UPDATE must abort");
     assert!(!err.sqlstate.is_empty());
 
-    let scope = engine.plugin_scope(OrgId::new(org.tenant_id), db.db_id);
+    let scope = engine.try_plugin_scope(OrgId::new(org.tenant_id), db.db_id)?;
     let snap = engine
       .probe()
       .plugin_reg
@@ -258,7 +270,12 @@ fn r2l9_01_alter_extension_update_failure_preserves_version_and_snapshot() -> Te
       .ok_or("pg_trgm snapshot missing after failed UPDATE")?;
     assert_eq!(snap.ext.version, before_ver);
 
-    let mut fresh = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut fresh = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let after_rows = exec(
       &mut fresh,
       "SELECT extversion FROM pg_extension WHERE extname = 'pg_trgm';",
@@ -331,7 +348,12 @@ fn r2l9_04_concurrent_same_name_cron_schedule_converges() -> TestResult {
   rt.block_on(Box::pin(async {
     let (_probe, metric, instance, engine, (org, db, role), mut sess_a) =
       setup_probe("cron_race_db").await?;
-    let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut sess_b = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
 
     metric.yield_each_call.set(true);
     let t_a = try_spawn_local(async move {
@@ -503,7 +525,9 @@ fn r2l9_04_parse_cron_call_overflow_and_db_name_without_postgres_fallback() -> T
     assert_eq!(cell(&jobs, 0, 0), "tenant_app_db");
 
     // Verify auth.db_name fallback when dir lacks db_id does not fall back to "postgres".
-    let mut uncataloged = auth_lookup(org, db, role).identity;
+    let mut uncataloged = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     uncataloged.db_id = DatabaseId::new(9_999_999);
     uncataloged.db_name = Box::from("isolated_custom_db");
     let mut custom_sess = EmbedSqlSession::new(Rc::clone(&engine), uncataloged);

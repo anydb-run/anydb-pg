@@ -4,7 +4,9 @@ use std::{error, rc::Rc};
 
 use anydb_base::{OrgId, SqlType, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::try_auth_lookup,
+};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use probe_store::ProbeStore;
@@ -60,7 +62,9 @@ async fn seed_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn err
     .await?;
   Ok(EmbedSqlSession::new(
     Rc::clone(&engine),
-    auth_lookup(org, db, role).identity,
+    try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
   ))
 }
 
@@ -101,7 +105,9 @@ fn ctas_preserves_array_enum_and_typmod_metadata() -> TestResult {
       .await?;
     let mut s = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(
       &mut s,
@@ -218,7 +224,9 @@ fn ctas_if_not_exists_skips_fill_across_stale_nodes() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine_a), auth);
 
     // Warm Node B's local directory before Node A creates the target.
@@ -227,7 +235,9 @@ fn ctas_if_not_exists_skips_fill_across_stale_nodes() -> TestResult {
       keyspace,
       &cfg,
     )?);
-    let auth_b = auth_lookup(org, db, role).identity;
+    let auth_b = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine_b), auth_b);
     exec(&mut sess_b, "CREATE SCHEMA IF NOT EXISTS warm_b").await?;
 
@@ -267,7 +277,12 @@ fn ctas_failure_propagates_cleanup_error() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut s = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut s = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     exec(
       &mut s,
       "CREATE TABLE keep (a int); INSERT INTO keep VALUES (1)",

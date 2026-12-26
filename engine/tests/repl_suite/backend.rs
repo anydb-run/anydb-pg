@@ -80,7 +80,7 @@ fn subscription_ddl_parses_options_and_cleans_up() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
+    let auth = try_auth_lookup(org.clone(), database.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(
@@ -126,7 +126,7 @@ fn replication_slot_listing_reads_persisted_slots() -> TestResult {
       .await?;
     let backend =
       engine.repl_backend_with::<BackgroundCdcFeed>(org.tenant_id, database.db_id.get());
-    let slot = SlotState::new("slot_a", "pgoutput", 0x10_0000_0010);
+    let slot = SlotState::try_new("slot_a", "pgoutput", 0x10_0000_0010)?;
     backend
       .put(
         &slot_key(org.tenant_id, database.db_id.get(), "slot_a"),

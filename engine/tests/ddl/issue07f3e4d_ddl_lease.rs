@@ -7,7 +7,7 @@ use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{DdlLease, ddl_shard_lease_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJobState};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_kv::KvStore;
 use execute::exec_all;
@@ -66,7 +66,9 @@ fn failed_unique_build_archives_the_job_and_releases_the_lease() -> TestResult {
       .map_err(|err| err.to_string())?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db, role).identity,
+      try_auth_lookup(org.clone(), db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     exec_all(

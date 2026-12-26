@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use anydb_base::{DatabaseId, cold_pin};
+use anydb_base::{DatabaseId, cold_pin, cold_stack};
 use anydb_plan::PlanNode;
 
 use super::{spi::is_set_constraints_sql, *};
@@ -231,7 +231,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         DatabaseId::new(auth.db_id.get()),
       )
     };
-    let cold = cold_pin(|| self.engine.ensure_db_loaded(org_id, db_id, self.budget))
+    let cold = cold_stack(self.engine.ensure_db_loaded(org_id, db_id, self.budget))
       .await
       .map_err(|err| PlError::raise("XX000", err.to_string()))?;
     if cold {
@@ -262,21 +262,21 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     sql: &str,
     param_li: &[OwnedDatum],
   ) -> PlResult<SqlOutcome> {
-    cold_pin(|| self.ensure_live_catalog()).await?;
+    cold_stack(self.ensure_live_catalog()).await?;
     if let Some(plan) = self.cached_plan(sql) {
-      return cold_pin(|| self.execute_bound(plan, param_li.to_vec())).await;
+      return self.execute_bound(plan, param_li.to_vec()).await;
     }
     if is_set_constraints_sql(sql) {
-      return cold_pin(|| self.execute_set_constraints(sql.to_owned())).await;
+      return self.execute_set_constraints(sql.to_owned()).await;
     }
     if is_pl_utility_ddl(sql) {
-      return cold_pin(|| self.execute_ddl(sql.to_owned())).await;
+      return self.execute_ddl(sql.to_owned()).await;
     }
-    if let Some(outcome) = cold_pin(|| self.try_execute_nested_routine(sql, param_li)).await? {
+    if let Some(outcome) = cold_stack(self.try_execute_nested_routine(sql, param_li)).await? {
       return Ok(outcome);
     }
     let (_, plan) = self.prepare_sql(sql)?;
-    cold_pin(|| self.execute_bound(plan, param_li.to_vec())).await
+    self.execute_bound(plan, param_li.to_vec()).await
   }
 
   /// Executes `SET CONSTRAINTS ...` inside a PL/pgSQL routine or trigger.
@@ -416,7 +416,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     param_li: Vec<OwnedDatum>,
   ) -> PlResult<EmbedCursor<B>> {
     if plan.stmt_kind() != StmtKind::Select {
-      let outcome = cold_pin(|| self.execute_bound(plan, param_li)).await?;
+      let outcome = self.execute_bound(plan, param_li).await?;
       return Ok(EmbedCursor::rows(outcome));
     }
     let host = self.clone();
@@ -496,15 +496,15 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     param_li: &[OwnedDatum],
   ) -> PlResult<EmbedCursor<B>> {
     let mut host = self.clone();
-    cold_pin(|| host.ensure_live_catalog()).await?;
+    cold_stack(host.ensure_live_catalog()).await?;
     if let Some(plan) = host.cached_plan(sql) {
-      return cold_pin(|| host.open_cursor_for_plan(plan, param_li.to_vec())).await;
+      return host.open_cursor_for_plan(plan, param_li.to_vec()).await;
     }
     let param_owned = param_li.to_vec();
-    if let Some(outcome) = cold_pin(|| host.try_execute_nested_routine(sql, &param_owned)).await? {
+    if let Some(outcome) = cold_stack(host.try_execute_nested_routine(sql, &param_owned)).await? {
       return Ok(EmbedCursor::rows(outcome));
     }
     let (_, plan) = host.prepare_sql(sql)?;
-    cold_pin(|| host.open_cursor_for_plan(plan, param_owned)).await
+    host.open_cursor_for_plan(plan, param_owned).await
   }
 }

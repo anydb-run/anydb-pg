@@ -32,7 +32,11 @@ impl<B: KvStore + Clone + 'static> CopyOutStream<B> {
   ) -> Self {
     let binary = config.format == CopyFormat::Binary;
     let header_pending = config.header && !binary;
-    let header = binary.then(binary_header);
+    let header = binary.then(|| {
+      let mut buf = Vec::with_capacity(PG_COPY_HEADER_LEN);
+      BinaryWriter::write_header(&mut buf);
+      buf
+    });
     Self {
       exec,
       binary,
@@ -70,11 +74,8 @@ impl<B: KvStore + Clone + 'static> CopyOutStream<B> {
         if self.binary && !self.trailer_sent {
           self.trailer_sent = true;
           // A zero-row stream still needs its header before the trailer.
-          let mut last = Vec::new();
-          if let Some(header) = self.header.take() {
-            last = header;
-          }
-          last.extend_from_slice(&(-1_i16).to_be_bytes());
+          let mut last = self.header.take().unwrap_or_default();
+          BinaryWriter::write_trailer(&mut last);
           return Ok(Some(last));
         }
         return Ok(None);
@@ -107,15 +108,12 @@ impl<B: KvStore + Clone + 'static> CopyOutStream<B> {
 
   /// Encodes one chunk as PostgreSQL binary `COPY` frames.
   fn binary_frame(&mut self, chunk: &DataChunk) -> PgResult<Vec<u8>> {
-    let mut frame = Vec::new();
-    if let Some(header) = self.header.take() {
-      frame = header;
-    }
+    let mut frame = self.header.take().unwrap_or_default();
     let mut field_buf = Vec::with_capacity(64);
+    let mut span_li = Vec::with_capacity(chunk.col_len());
     for row in 0..chunk.row_len() {
-      let ncol = i16::try_from(chunk.col_len())
-        .map_err(|_| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "too many COPY columns"))?;
-      frame.extend_from_slice(&ncol.to_be_bytes());
+      field_buf.clear();
+      span_li.clear();
       for col in 0..chunk.col_len() {
         // The column count already reached the wire, so a missing cell must
         // fail the statement instead of emitting a truncated frame.
@@ -126,27 +124,22 @@ impl<B: KvStore + Clone + 'static> CopyOutStream<B> {
           )
         })?;
         if cell.is_null() {
-          frame.extend_from_slice(&(-1_i32).to_be_bytes());
+          span_li.push(None);
           continue;
         }
-        field_buf.clear();
+        let start = field_buf.len();
         encode_datum_binary(cell, &mut field_buf)
           .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
-        let len = i32::try_from(field_buf.len())
-          .map_err(|_| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "COPY field exceeds i32"))?;
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(&field_buf);
+        span_li.push(Some((start, field_buf.len())));
       }
+      let row_slices: Vec<Option<&[u8]>> = span_li
+        .iter()
+        .copied()
+        .map(|span| span.and_then(|(start, end)| field_buf.get(start..end)))
+        .collect();
+      BinaryWriter::write_row(&mut frame, &row_slices)
+        .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
     }
     Ok(frame)
   }
-}
-
-/// PostgreSQL binary `COPY` stream header.
-fn binary_header() -> Vec<u8> {
-  let mut buf = Vec::with_capacity(19);
-  buf.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
-  buf.extend_from_slice(&0_u32.to_be_bytes());
-  buf.extend_from_slice(&0_u32.to_be_bytes());
-  buf
 }

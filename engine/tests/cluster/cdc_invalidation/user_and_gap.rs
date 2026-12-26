@@ -24,16 +24,20 @@ fn cdc_poll_gap_fences_old_sessions_until_the_feed_recovers() -> TestResult {
       .seed("gap_t", "gap_db", "admin", TimeoutCeiling::default())
       .await?;
     let idle = IdlePoolGroup::default();
-    let (_core, slots) = attach_listener_slots(&idle)?;
-    park_test_session(
-      &slots,
-      61,
-      OrgId::new(org.tenant_id),
-      db.db_id,
-      Tso::ZERO,
-      CancelSecret::Mac([7; 4]),
-    );
-    let auth = auth_lookup(org.clone(), db, role).identity;
+    let mut fx = park_real_sessions(
+      &idle,
+      vec![build_test_session(
+        61,
+        OrgId::new(org.tenant_id),
+        db.db_id,
+        Tso::ZERO,
+        CancelSecret::Mac([7; 4]),
+      )],
+    )
+    .await?;
+    let auth = try_auth_lookup(org.clone(), db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let old = EmbedSqlSession::new(Rc::clone(&engine), auth);
     engine.register_local_abort_hook(0, LocalAbortHook::new(CancelRegistry::new()?, idle.clone()));
 
@@ -47,7 +51,9 @@ fn cdc_poll_gap_fences_old_sessions_until_the_feed_recovers() -> TestResult {
       old.is_terminated(),
       "a reconnect gap must fence sessions admitted before its checkpoint"
     );
-    assert!(slots.test_is_aborted(61));
+    let swept = fx.pool.sweep();
+    assert_eq!(swept.resumed_ids().collect::<Vec<_>>(), vec![61]);
+    assert!(!fx.slots.contains_pid(61));
     let gap = engine.revoke_status(OrgId::new(org.tenant_id));
     assert!(
       !gap.complete,
@@ -163,11 +169,15 @@ fn disabled_user_rejects_queries_after_org_invalidation_only() -> TestResult {
       .ok_or("missing bob role")?;
     let mut peer_alice = EmbedSqlSession::new(
       Rc::clone(&peer),
-      auth_lookup(org.clone(), db.clone(), alice_role).identity,
+      try_auth_lookup(org.clone(), db.clone(), alice_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut peer_bob = EmbedSqlSession::new(
       Rc::clone(&peer),
-      auth_lookup(org.clone(), db.clone(), bob_role).identity,
+      try_auth_lookup(org.clone(), db.clone(), bob_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(&mut peer_alice, "SELECT 1").await?;
     exec(&mut peer_bob, "SELECT 1").await?;

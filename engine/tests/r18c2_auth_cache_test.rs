@@ -6,7 +6,7 @@ use std::{error, rc::Rc, time::Duration};
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbConfig, CreateRoleSpec, EngineCtx, PgOrgAuth, PgRoleMember, session_identity,
+  AnyDbConfig, CreateRoleSpec, EngineCtx, PgOrgAuth, PgRoleMember, auth::try_session_identity,
 };
 use anydb_rel_sys::{PrincipalRow, PrincipalRowKey};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
@@ -341,8 +341,10 @@ fn different_roles_of_same_org_do_not_block_cold_role_snapshot_load() -> TestRes
         None,
       ))
       .await?;
-    let alice_id = session_identity(&org, &db, &alice);
-    let bob_id = session_identity(&org, &db, &bob);
+    let alice_id = try_session_identity(&org, &db, &alice)
+      .expect("session identity requires non-zero tenant and role ids");
+    let bob_id = try_session_identity(&org, &db, &bob)
+      .expect("session identity requires non-zero tenant and role ids");
     engine
       .validate_session_access(&alice_id, false, TimeoutBudget::empty())
       .await
@@ -410,7 +412,8 @@ fn over_budget_role_snapshot_insert_is_rejected_but_session_access_succeeds() ->
           TimeoutCeiling::default(),
         )
         .await?;
-      let alice_id = session_identity(&org, &db, &alice);
+      let alice_id = try_session_identity(&org, &db, &alice)
+        .expect("session identity requires non-zero tenant and role ids");
 
       engine
         .validate_session_access(&alice_id, false, TimeoutBudget::empty())

@@ -217,14 +217,14 @@ fn user_usage_row_li(ctx: &SysContext) -> Vec<Row> {
 /// Real number of hours in the calendar month containing `now_ts`.
 fn month_hours(now_ts: i64) -> f64 {
   let day = now_ts.div_euclid(86_400);
-  let (year, month, _) = civil_from_days(day);
-  let start = days_from_civil(year, month, 1);
+  let (year, month, _) = civil_date::civil_from_days(day);
+  let start = civil_date::days_from_civil(year, month, 1);
   let (next_year, next_month) = if month == 12 {
-    (year + 1, 1)
+    (year.saturating_add(1), 1)
   } else {
     (year, month + 1)
   };
-  let end = days_from_civil(next_year, next_month, 1);
+  let end = civil_date::days_from_civil(next_year, next_month, 1);
   ((end - start) * 24) as f64
 }
 

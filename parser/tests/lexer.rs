@@ -236,3 +236,50 @@ fn for_is_a_keyword_inside_substring() {
     TokenKind::Keyword { text: "for", info } if info.category == KeywordCategory::Reserved
   )));
 }
+
+#[test]
+fn ar102_04_unicode_nul_numeric_underscores_and_linear_scans() {
+  for bad_escape in [
+    r#"U&'\0000'"#,
+    r#"U&"\0000""#,
+    r#"U&'\+000000'"#,
+    r#"U&'\D800'"#,
+    r#"U&'\D83D\0041'"#,
+    r#"E'\uD800'"#,
+  ] {
+    let err = Lexer::new(bad_escape).next_token();
+    assert!(
+      matches!(err, Err(e) if e.kind == ErrorKind::BadEscape && e.sqlstate() == "22025"),
+      "input={bad_escape}"
+    );
+  }
+
+  for bad_num in [
+    "1._2", "0x_1", "0o_1", "0b_1", "1_", "1__2", "0x1__2", "1.5e_1",
+  ] {
+    let err = Lexer::new(bad_num).next_token();
+    assert!(
+      matches!(err, Err(e) if e.kind == ErrorKind::BadNumber && e.sqlstate() == "42601"),
+      "input={bad_num}"
+    );
+  }
+
+  let mut many = "E'abc' ".repeat(10_000);
+  many.push_str(r"E'x\ny'");
+  let token_li = lex(&many);
+  assert_eq!(token_li.len(), 10_002);
+  assert!(matches!(
+    &token_li[10_000].kind,
+    TokenKind::String { value, kind: StrKind::Escape } if value.as_str() == "x\ny"
+  ));
+
+  let tag = format!("${}$", "a".repeat(200));
+  let near_miss = format!("${}b", "a".repeat(199));
+  let body = near_miss.repeat(200);
+  let dollar_sql = format!("{tag}{body}{tag}");
+  let d_tokens = lex(&dollar_sql);
+  assert!(matches!(
+    &d_tokens[0].kind,
+    TokenKind::String { value, .. } if value.as_str() == body
+  ));
+}

@@ -8,7 +8,7 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::{SYS_REPL_SLOT, repl_slot_key, table_prefix_with};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::SlotState;
 use hio::MockRuntime;
@@ -68,14 +68,17 @@ fn refresh_cluster_view_rejects_malformed_slot_key() -> TestResult {
       .await?;
     let org_id = org.tenant_id;
     let db_id = db.db_id.get();
-    let mut auth = auth_lookup(org, db, role).identity.clone();
+    let mut auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     auth.is_superuser = true;
 
     let ts = engine.probe().tso.tso().await?;
     let now_ms = tso_physical_ms(ts);
-    let mut live = SlotState::new("slot_live", "pgoutput", 0x1000);
+    let mut live = SlotState::try_new("slot_live", "pgoutput", 0x1000)?;
     live.acquire(7, now_ms, 60_000)?;
-    let mut expired = SlotState::new("slot_expired", "pgoutput", 0x1000);
+    let mut expired = SlotState::try_new("slot_expired", "pgoutput", 0x1000)?;
     expired.acquire(8, 0, 0)?;
 
     // Expect `SlotState::encode(&self) -> Result<Vec<u8>>` from sibling r15p3.
@@ -154,14 +157,17 @@ fn refresh_cluster_view_rejects_corrupt_slot_state() -> TestResult {
       .await?;
     let org_id = org.tenant_id;
     let db_id = db.db_id.get();
-    let mut auth = auth_lookup(org, db, role).identity.clone();
+    let mut auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     auth.is_superuser = true;
 
     let ts = engine.probe().tso.tso().await?;
     let now_ms = tso_physical_ms(ts);
-    let mut live = SlotState::new("slot_live", "pgoutput", 0x1000);
+    let mut live = SlotState::try_new("slot_live", "pgoutput", 0x1000)?;
     live.acquire(7, now_ms, 60_000)?;
-    let unleased = SlotState::new("slot_unleased", "pgoutput", 0x1000);
+    let unleased = SlotState::try_new("slot_unleased", "pgoutput", 0x1000)?;
 
     // Expect `SlotState::encode(&self) -> Result<Vec<u8>>` from sibling r15p3.
     let live_raw = live.encode()?;
@@ -207,7 +213,7 @@ fn refresh_cluster_view_rejects_corrupt_slot_state() -> TestResult {
     );
 
     // Replacing the corrupt row with a valid live slot restores clean refresh.
-    let mut repaired = SlotState::new("slot_corrupt", "pgoutput", 0x1000);
+    let mut repaired = SlotState::try_new("slot_corrupt", "pgoutput", 0x1000)?;
     repaired.acquire(9, now_ms, 60_000)?;
     engine
       .probe()

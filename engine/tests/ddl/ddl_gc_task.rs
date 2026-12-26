@@ -7,7 +7,7 @@ use anydb_catalog::{CatalogMutation, TableExtList, commit_mutation_li, gc_task_o
 use anydb_ddl::{GcAdvance, GcQueue, GcRun, GcTarget, GcTask, SafePointSet, physical_range_li};
 use anydb_index::index_prefix;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_spi_type::{EngineId, KeyspaceSlot};
@@ -319,7 +319,9 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     let db = db_meta.db_id;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_meta, db_meta, role).identity,
+      try_auth_lookup(org_meta, db_meta, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     run(&mut session, "CREATE TABLE t (id int8)").await?;
     let table = engine

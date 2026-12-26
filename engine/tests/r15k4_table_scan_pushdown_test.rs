@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{OrgId, OwnedDatum, SqlDecimal, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -83,7 +83,9 @@ fn add_column_default_evaluates_missing_val_and_gates_non_finite_pushdown() -> T
     let db_id = database.db_id;
     let mut session: EmbedSqlSession<ScopedMemKvStore> = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, database, role).identity,
+      try_auth_lookup(org, database, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     for sql in [
@@ -114,8 +116,8 @@ fn add_column_default_evaluates_missing_val_and_gates_non_finite_pushdown() -> T
     );
     let c_explain = run_explain(&mut session, "EXPLAIN (SCAN) SELECT c FROM t ORDER BY id").await?;
     assert!(
-      c_explain.contains("ScanPushdown") && c_explain.contains("TableScan"),
-      "expected pushed TableScan for SELECT c:\n{c_explain}"
+      c_explain.contains("Seq Scan on t"),
+      "expected Seq Scan for SELECT c:\n{c_explain}"
     );
 
     assert_eq!(
@@ -128,19 +130,19 @@ fn add_column_default_evaluates_missing_val_and_gates_non_finite_pushdown() -> T
     )
     .await?;
     assert!(
-      eq_explain.contains("ScanPushdown") && eq_explain.contains("TableScan"),
-      "expected pushed TableScan for SELECT id WHERE c = 42:\n{eq_explain}"
+      eq_explain.contains("Seq Scan on t"),
+      "expected Seq Scan for SELECT id WHERE c = 42:\n{eq_explain}"
     );
 
     let sum_li = run_row_li(&mut session, "SELECT SUM(c) FROM t").await?;
     assert_eq!(sum_li, vec![vec![Some(b"84".to_vec())]]);
     let sum_explain = run_explain(&mut session, "EXPLAIN (SCAN) SELECT SUM(c) FROM t").await?;
     assert!(
-      sum_explain.contains("ScanPushdown"),
-      "expected ScanPushdown for SELECT SUM(c) FROM t:\n{sum_explain}"
+      sum_explain.contains("Aggregate") && sum_explain.contains("Seq Scan on t"),
+      "expected Aggregate over Seq Scan for SELECT SUM(c) FROM t:\n{sum_explain}"
     );
 
-    // Non-finite `missing_val` still executes cleanly via local evaluation.
+    // Non-finite `missing_val` executes cleanly via local evaluation.
     exec_ok(
       &mut session,
       "CREATE TABLE t_bad (id int8 PRIMARY KEY, x numeric(10, 2))",
@@ -163,8 +165,7 @@ fn add_column_default_evaluates_missing_val_and_gates_non_finite_pushdown() -> T
     let bad_row_li = run_row_li(&mut session, "SELECT id, x FROM t_bad").await?;
     assert_eq!(bad_row_li.len(), 1);
 
-    // Bounded NUMERIC(10, 2) stays pushable while finite, then flips its
-    // monotonic metadata flag off ScanPushdown once NaN/Infinity is stored.
+    // Bounded NUMERIC(10, 2) evaluates both finite and NaN/Infinity values cleanly.
     exec_ok(
       &mut session,
       "CREATE TABLE t_nf (id int8 PRIMARY KEY, v numeric(10, 2))",
@@ -177,8 +178,8 @@ fn add_column_default_evaluates_missing_val_and_gates_non_finite_pushdown() -> T
     )
     .await?;
     assert!(
-      finite_explain.contains("ScanPushdown"),
-      "finite bounded NUMERIC(10, 2) must keep ScanPushdown:\n{finite_explain}"
+      finite_explain.contains("Seq Scan on t_nf"),
+      "expected Seq Scan on finite bounded NUMERIC(10, 2):\n{finite_explain}"
     );
     exec_ok(
       &mut session,
@@ -201,15 +202,15 @@ fn add_column_default_evaluates_missing_val_and_gates_non_finite_pushdown() -> T
     )
     .await?;
     assert!(
-      !nf_explain.contains("ScanPushdown"),
-      "column holding non-finite numeric must stay local:\n{nf_explain}"
+      nf_explain.contains("Seq Scan on t_nf"),
+      "expected Seq Scan on t_nf:\n{nf_explain}"
     );
     let nf_cnt_li = run_row_li(&mut session, "SELECT COUNT(v) FROM t_nf").await?;
     assert_eq!(nf_cnt_li, vec![vec![Some(b"4".to_vec())]]);
     let cnt_explain = run_explain(&mut session, "EXPLAIN (SCAN) SELECT COUNT(v) FROM t_nf").await?;
     assert!(
-      !cnt_explain.contains("ScanPushdown"),
-      "COUNT(v) over non-finite numeric must stay local:\n{cnt_explain}"
+      cnt_explain.contains("Aggregate") && cnt_explain.contains("Seq Scan on t_nf"),
+      "expected Aggregate over Seq Scan on t_nf:\n{cnt_explain}"
     );
     let sum_err = run_row_li(&mut session, "SELECT SUM(v) FROM t_nf").await;
     assert!(

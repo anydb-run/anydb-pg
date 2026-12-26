@@ -4,12 +4,16 @@ use anydb_tuple::RowKeyAad;
 
 use super::*;
 
+fn slot_state(name: &str) -> SlotState {
+  SlotState::try_new(name, "pgoutput", 0).expect("valid slot state")
+}
+
 #[test]
 fn maintain_installs_the_pd_safe_point_after_the_slot_cas() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   let cfg = config();
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = slot_state("slot_a");
   slot
     .acknowledge(LsnTsoCodec::commit_lsn(200))
     .expect("confirmed");
@@ -30,7 +34,7 @@ fn confirm_skips_writes_when_flush_lsn_does_not_advance() {
   let mut cfg = config();
   cfg.lease_ttl_ms = 30_000;
   let initial_lsn = LsnTsoCodec::commit_lsn(200);
-  let mut slot = SlotState::new("slot_r18c6", "pgoutput", 0);
+  let mut slot = slot_state("slot_r18c6");
   slot.acknowledge(initial_lsn).expect("ack");
   slot
     .acquire(cfg.owner_id, 1, cfg.lease_ttl_ms)
@@ -72,7 +76,7 @@ fn maintain_renews_a_lease_before_expiry() {
   let mut cfg = config();
   cfg.lease_ttl_ms = 1_000;
   let owner = cfg.owner_id;
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = slot_state("slot_a");
   slot.acquire(owner, 100, cfg.lease_ttl_ms).expect("acquire");
   backend.seed_slot(&slot);
   backend.set_tso(tso_at(1_099));
@@ -94,7 +98,7 @@ fn maintain_rejects_an_expired_lease_without_moving_progress() {
     let backend = MockBackend::new();
     let mut cfg = config();
     cfg.lease_ttl_ms = 1_000;
-    let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+    let mut slot = slot_state("slot_a");
     slot
       .acknowledge(LsnTsoCodec::commit_lsn(200))
       .expect("confirmed");
@@ -125,7 +129,7 @@ fn feedback_rejects_an_expired_lease_without_moving_progress() {
     let backend = MockBackend::new();
     let mut cfg = config();
     cfg.lease_ttl_ms = 1_000;
-    let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+    let mut slot = slot_state("slot_a");
     slot
       .acquire(cfg.owner_id, 100, cfg.lease_ttl_ms)
       .expect("acquire");
@@ -164,7 +168,7 @@ fn fenced_maintain_never_touches_the_pd_safe_point() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   let cfg = config();
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = slot_state("slot_a");
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
   backend.set_tso(2_000);
@@ -180,7 +184,7 @@ fn fenced_finish_keeps_the_new_owner_safe_point() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   let cfg = config();
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = slot_state("slot_a");
   slot.temporary = true;
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
@@ -198,7 +202,7 @@ fn fenced_drop_keeps_the_new_owner_safe_point() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   let cfg = config();
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = slot_state("slot_a");
   slot.temporary = true;
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
@@ -217,7 +221,7 @@ fn dropped_sink_preserves_advanced_confirmed_position() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   let cfg = config();
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = slot_state("slot_a");
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
   backend.set_tso(1_000);
@@ -277,7 +281,7 @@ fn dropped_sink_preserves_advanced_confirmed_position() {
 fn cancelled_resumed_transaction_never_fabricates_a_commit() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = slot_state("slot_a");
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend, config(), slot, setup()).expect("sink");
   let key = row_key();
@@ -349,7 +353,7 @@ fn dropped_sink_cleanup_checks_the_creation_identity() {
   let backend = MockBackend::new();
   let mut cfg = config();
   cfg.owner_id = 11;
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = slot_state("slot_a");
   slot.temporary = true;
   slot.session_id = 11;
   slot.acquire(11, 1, 10_000_000).expect("acquire");
@@ -358,7 +362,7 @@ fn dropped_sink_cleanup_checks_the_creation_identity() {
 
   // A replacement temporary slot reuses the name, session and lease epoch but
   // carries a fresh creation generation.
-  let mut replaced = SlotState::new("slot_a", "pgoutput", 0);
+  let mut replaced = slot_state("slot_a");
   replaced.temporary = true;
   replaced.session_id = 11;
   replaced.lease_epoch = slot.lease_epoch;
@@ -381,14 +385,14 @@ fn fenced_finish_checks_the_creation_identity() {
   let backend = MockBackend::new();
   let mut cfg = config();
   cfg.owner_id = 11;
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = slot_state("slot_a");
   slot.temporary = true;
   slot.session_id = 11;
   slot.acquire(11, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot.clone(), setup()).expect("sink");
 
-  let mut replaced = SlotState::new("slot_a", "pgoutput", 0);
+  let mut replaced = slot_state("slot_a");
   replaced.temporary = true;
   replaced.session_id = 11;
   replaced.lease_epoch = slot.lease_epoch;
@@ -407,7 +411,7 @@ fn persistent_fenced_finish_returns_lease_fenced_and_preserves_persisted_progres
   //    must return `Error::LeaseFenced` and disarm `Drop` without extra `get`.
   let backend = MockBackend::new();
   let cfg = config();
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = slot_state("slot_a");
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
@@ -427,7 +431,7 @@ fn persistent_fenced_finish_returns_lease_fenced_and_preserves_persisted_progres
   //    so confirmed progress never regresses to an earlier `self.slot` snapshot.
   let backend2 = MockBackend::new();
   let cfg2 = config();
-  let mut stale_slot = SlotState::new("slot_b", "pgoutput", 0);
+  let mut stale_slot = slot_state("slot_b");
   stale_slot
     .acquire(cfg2.owner_id, 1, 10_000_000)
     .expect("acquire");
@@ -448,7 +452,7 @@ fn temporary_finish_safe_point_error_propagates_without_extra_drop_get() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   let cfg = config();
-  let mut slot = SlotState::new("slot_tmp", "pgoutput", 0);
+  let mut slot = slot_state("slot_tmp");
   slot.temporary = true;
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);

@@ -208,12 +208,10 @@ impl<B: KvStore + Clone + 'static> TriggerHostImpl<'_, B> {
     let origin =
       TenantId::new(tenant_id).ok_or_else(|| Tier2Error::message("trigger tenant id is zero"))?;
     let envelope = OutboxEnvelope {
-      origin_tenant_id: tenant_id,
       runner_tenant_id: tenant_id,
       engine_id: EngineId::PG.get(),
       source_path,
       event_kind,
-      commit_ts: ts_ms,
       trace_id: event_id,
       inline_payload: payload,
       locator: Vec::new(),

@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_type::EngineId;
 use anydb_usage::{
@@ -56,7 +56,9 @@ fn ddl_database_owner_registers_transfers_and_retires_usage() -> TestResult {
     let org_id = OrgId::new(org.tenant_id);
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, db, admin_role).identity,
+      try_auth_lookup(org, db, admin_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     let owner = create_bound_role(&engine, &mut admin, org_id, "owner_u").await?;
@@ -201,7 +203,9 @@ fn alter_owner_before_first_fold_moves_registered_pointer() -> TestResult {
     let org_id = OrgId::new(org.tenant_id);
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, db, admin_role).identity,
+      try_auth_lookup(org, db, admin_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let owner = create_bound_role(&engine, &mut admin, org_id, "early_u").await?;
     let next_owner = create_bound_role(&engine, &mut admin, org_id, "later_u").await?;

@@ -7,7 +7,7 @@ use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::MeshLockWake;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup, engine::DEFAULT_SCHEMA_ID,
 };
 use hio::MockRuntime;
 use support::unique_node_id;
@@ -22,62 +22,23 @@ use crate::{
 type TestResult = Result<(), Box<dyn error::Error>>;
 type RefreshFence = ([u8; 16], u64, u64);
 
-fn read_u32(payload: &[u8], pos: &mut usize) -> Result<u32, String> {
-  let end = pos.checked_add(4).ok_or("offset overflow")?;
-  let raw: [u8; 4] = payload
-    .get(*pos..end)
-    .ok_or("truncated view payload")?
-    .try_into()
-    .map_err(|_| String::from("bad view payload field"))?;
-  *pos = end;
-  Ok(u32::from_be_bytes(raw))
-}
-
-fn skip(payload: &[u8], pos: &mut usize, len: usize) -> Result<(), String> {
-  let end = pos.checked_add(len).ok_or("offset overflow")?;
-  if payload.get(*pos..end).is_none() {
-    return Err(String::from("truncated view payload"));
-  }
-  *pos = end;
-  Ok(())
-}
+#[derive(Debug, Default, icode::Encode, icode::Decode)]
+struct ViewWire(
+  Vec<(String, u32, bool)>,
+  String,
+  bool,
+  Option<u64>,
+  bool,
+  u64,
+  #[icode(default)] Option<RefreshFence>,
+);
 
 /// Rewrites the trailing refresh fence of an encoded `SYS_META_VIEW` payload.
 fn rewrite_view_fence(payload: &[u8], fence: Option<RefreshFence>) -> Result<Vec<u8>, String> {
-  let mut pos = 0_usize;
-  if payload.get(pos) != Some(&1) {
-    return Err(String::from("unsupported view payload version"));
-  }
-  pos += 1;
-  let col_cnt = read_u32(payload, &mut pos)? as usize;
-  for _ in 0..col_cnt {
-    let name_len = read_u32(payload, &mut pos)? as usize;
-    skip(payload, &mut pos, name_len)?;
-    skip(payload, &mut pos, 4)?;
-    skip(payload, &mut pos, 1)?;
-  }
-  let query_len = read_u32(payload, &mut pos)? as usize;
-  skip(payload, &mut pos, query_len)?;
-  skip(payload, &mut pos, 1)?;
-  let backing_tag = payload.get(pos).copied().ok_or("truncated view payload")?;
-  pos += 1;
-  match backing_tag {
-    0 => {}
-    1 => skip(payload, &mut pos, 8)?,
-    _ => return Err(String::from("invalid backing table tag")),
-  }
-  skip(payload, &mut pos, 1 + 8)?;
-  let mut out = payload[..pos].to_vec();
-  match fence {
-    None => out.push(0),
-    Some((owner, expire_ms, token)) => {
-      out.push(1);
-      out.extend_from_slice(&owner);
-      out.extend_from_slice(&expire_ms.to_be_bytes());
-      out.extend_from_slice(&token.to_be_bytes());
-    }
-  }
-  Ok(out)
+  let mut wire: ViewWire =
+    icode::decode(payload).map_err(|err| format!("corrupt view payload: {err}"))?;
+  wire.6 = fence;
+  Ok(icode::encode(&wire))
 }
 
 #[test]
@@ -101,7 +62,9 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     run(
       &mut session,
@@ -214,7 +177,9 @@ fn standalone_refresh_does_not_wait_for_schema_barrier() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     run(
       &mut session,

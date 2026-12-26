@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_plugin_core::PluginSet;
 use anydb_spi_plugin::{PgPlugin, PluginManifest};
 use hio::MockRuntime;
@@ -118,7 +118,9 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
     let db_id = db.db_id;
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(
       &mut sess_a,
@@ -143,7 +145,9 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
     let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
     let mut sess_b = EmbedSqlSession::new(
       node_b,
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(&mut sess_b, "ALTER SEQUENCE a_seq INCREMENT BY 5").await?;
 
@@ -206,7 +210,9 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
     let db_id = db.db_id;
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(
       &mut sess_a,
@@ -237,7 +243,9 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
       .map_err(|e| e.to_string())?;
     let mut sess_b = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     // A remote core adds an extension this core never installed, so the reload
     // must install it before it can finish.

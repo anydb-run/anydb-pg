@@ -11,14 +11,6 @@ pub struct RuntimeMetric {
   request_cnt: Cell<u64>,
   usage_flush_cnt: Cell<u64>,
   auto_id_fetch_cnt: Cell<u64>,
-  paging_split_cnt: Cell<u64>,
-  skip_bucket_cnt: Cell<u64>,
-  lock_resolve_cnt: Cell<u64>,
-  region_retry_cnt: Cell<u64>,
-  tso_us: Cell<u64>,
-  tikv_slow_score: Cell<f64>,
-  cdc_lag_ms: Cell<u64>,
-  replication_lag_ms: Cell<u64>,
   started: Instant,
 }
 
@@ -38,14 +30,6 @@ impl RuntimeMetric {
       request_cnt: Cell::new(0),
       usage_flush_cnt: Cell::new(0),
       auto_id_fetch_cnt: Cell::new(0),
-      paging_split_cnt: Cell::new(0),
-      skip_bucket_cnt: Cell::new(0),
-      lock_resolve_cnt: Cell::new(0),
-      region_retry_cnt: Cell::new(0),
-      tso_us: Cell::new(0),
-      tikv_slow_score: Cell::new(0.0),
-      cdc_lag_ms: Cell::new(0),
-      replication_lag_ms: Cell::new(0),
       started: Instant::now(),
     }
   }
@@ -133,110 +117,6 @@ impl RuntimeMetric {
   #[inline]
   pub const fn idle_conn(&self) -> u64 {
     self.idle_conn.get()
-  }
-
-  /// Records one coprocessor paging split.
-  #[inline]
-  pub fn record_paging_split(&self) {
-    self
-      .paging_split_cnt
-      .set(self.paging_split_cnt.get().saturating_add(1));
-  }
-
-  /// Records one scan that skipped region buckets.
-  #[inline]
-  pub fn record_skip_bucket(&self) {
-    self
-      .skip_bucket_cnt
-      .set(self.skip_bucket_cnt.get().saturating_add(1));
-  }
-
-  /// Records one resolved lock transaction.
-  #[inline]
-  pub fn record_lock_resolve(&self) {
-    self
-      .lock_resolve_cnt
-      .set(self.lock_resolve_cnt.get().saturating_add(1));
-  }
-
-  /// Records one region retry.
-  #[inline]
-  pub fn record_region_retry(&self) {
-    self
-      .region_retry_cnt
-      .set(self.region_retry_cnt.get().saturating_add(1));
-  }
-
-  /// Records the latest TSO round trip in microseconds.
-  #[inline]
-  pub fn record_tso_us(&self, micros: u64) {
-    self.tso_us.set(micros);
-  }
-
-  /// Records the latest TiKV slow score.
-  #[inline]
-  pub fn record_slow_score(&self, score: f64) {
-    self.tikv_slow_score.set(score);
-  }
-
-  /// Records the latest CDC resolved-timestamp lag.
-  #[inline]
-  pub fn record_cdc_lag_ms(&self, lag_ms: u64) {
-    self.cdc_lag_ms.set(lag_ms);
-  }
-
-  /// Records the latest replication lag.
-  #[inline]
-  pub fn record_replication_lag_ms(&self, lag_ms: u64) {
-    self.replication_lag_ms.set(lag_ms);
-  }
-
-  /// Coprocessor paging splits observed.
-  #[inline]
-  pub const fn paging_split_cnt(&self) -> u64 {
-    self.paging_split_cnt.get()
-  }
-
-  /// Scans that skipped region buckets.
-  #[inline]
-  pub const fn skip_bucket_cnt(&self) -> u64 {
-    self.skip_bucket_cnt.get()
-  }
-
-  /// Resolved lock transactions.
-  #[inline]
-  pub const fn lock_resolve_cnt(&self) -> u64 {
-    self.lock_resolve_cnt.get()
-  }
-
-  /// Region retries observed.
-  #[inline]
-  pub const fn region_retry_cnt(&self) -> u64 {
-    self.region_retry_cnt.get()
-  }
-
-  /// Latest TSO round trip in microseconds.
-  #[inline]
-  pub const fn tso_us(&self) -> u64 {
-    self.tso_us.get()
-  }
-
-  /// Latest TiKV slow score.
-  #[inline]
-  pub const fn tikv_slow_score(&self) -> f64 {
-    self.tikv_slow_score.get()
-  }
-
-  /// Latest CDC lag in milliseconds.
-  #[inline]
-  pub const fn cdc_lag_ms(&self) -> u64 {
-    self.cdc_lag_ms.get()
-  }
-
-  /// Latest replication lag in milliseconds.
-  #[inline]
-  pub const fn replication_lag_ms(&self) -> u64 {
-    self.replication_lag_ms.get()
   }
 
   /// Whole seconds since the worker started.

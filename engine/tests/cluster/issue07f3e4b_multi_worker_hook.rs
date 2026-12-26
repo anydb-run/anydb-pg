@@ -21,7 +21,7 @@ use hio::{MockRuntime, Runtime};
 use stack::on_test_stack;
 
 use crate::{
-  cdc_invalidation::{attach_listener_slots, park_test_session},
+  cdc_invalidation::{build_test_session, park_real_sessions},
   stack, support,
 };
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -153,28 +153,35 @@ fn parked_db_terminate_covers_every_matching_session() -> TestResult {
       let other_db = DatabaseId::new(42);
       let other_org = OrgId::new(32);
       let idle = IdlePoolGroup::default();
-      let (_core, slots) = attach_listener_slots(&idle)?;
-      for (pid, owner, database) in [
-        (301, org, db),
-        (302, org, db),
-        (303, org, other_db),
-        (304, other_org, db),
-      ] {
-        park_test_session(
-          &slots,
-          pid,
-          owner,
-          database,
-          Tso::new(u64::from(pid)),
-          CancelSecret::Mac([7; 4]),
-        );
-      }
+      let mut fx = park_real_sessions(
+        &idle,
+        [
+          (301, org, db),
+          (302, org, db),
+          (303, org, other_db),
+          (304, other_org, db),
+        ]
+        .into_iter()
+        .map(|(pid, owner, database)| {
+          build_test_session(
+            pid,
+            owner,
+            database,
+            Tso::new(u64::from(pid)),
+            CancelSecret::Mac([7; 4]),
+          )
+        })
+        .collect(),
+      )
+      .await?;
       engine
         .register_local_abort_hook(0, LocalAbortHook::new(CancelRegistry::new()?, idle.clone()));
       assert_eq!(engine.local_db_session_cnt(org, db), 2);
       assert_eq!(engine.terminate_local_db_sessions(org, db), 2);
-      assert!(slots.test_is_aborted(301) && slots.test_is_aborted(302));
-      assert!(!slots.test_is_aborted(303) && !slots.test_is_aborted(304));
+      let mut aborted: Vec<u64> = fx.pool.sweep().resumed_ids().collect();
+      aborted.sort_unstable();
+      assert_eq!(aborted, vec![301, 302]);
+      assert!(fx.slots.contains_pid(303) && fx.slots.contains_pid(304));
       Ok::<(), Box<dyn error::Error>>(())
     }))
     .map_err(|err| err.to_string())?;
@@ -192,8 +199,17 @@ fn parked_activity_lists_complete_fields() -> TestResult {
       let org = OrgId::new(51);
       let db = DatabaseId::new(61);
       let idle = IdlePoolGroup::default();
-      let (_core, slots) = attach_listener_slots(&idle)?;
-      park_test_session(&slots, 401, org, db, Tso::new(9), CancelSecret::Mac([7; 4]));
+      let _fx = park_real_sessions(
+        &idle,
+        vec![build_test_session(
+          401,
+          org,
+          db,
+          Tso::new(9),
+          CancelSecret::Mac([7; 4]),
+        )],
+      )
+      .await?;
       engine
         .register_local_abort_hook(0, LocalAbortHook::new(CancelRegistry::new()?, idle.clone()));
       let rows = engine.cluster_activity_all_li();

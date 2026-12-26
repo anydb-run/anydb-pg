@@ -219,7 +219,7 @@ fn copy_in_large_record_across_chunk_scan_once_and_decode() -> TestResult {
   })
 }
 
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{EmbedSqlSession, auth::try_auth_lookup};
 use hio_exec::sleep;
 
 #[test]
@@ -574,7 +574,10 @@ fn copy_in_cancel_releases_blocked_worker_lock_promptly() -> TestResult {
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity.clone();
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut holder = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut copier = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_ok(

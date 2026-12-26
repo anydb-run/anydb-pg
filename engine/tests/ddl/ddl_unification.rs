@@ -7,7 +7,7 @@ use std::{error, rc::Rc};
 use anydb_base::{OrgId, TimeoutBudget};
 use anydb_ddl::{GcQueue, physical_range_li};
 use anydb_pg_engine::{
-  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, auth::try_auth_lookup, engine::DEFAULT_SCHEMA_ID,
 };
 use anydb_spi_tenant::CapMask;
 use ddl::new_session;
@@ -532,10 +532,16 @@ fn maintenance_tier2_visibility_owner_checks_and_drop_unsupported() -> TestResul
       .await?;
     let mut alice_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), database.clone(), alice).identity,
+      try_auth_lookup(org.clone(), database.clone(), alice)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
-    let mut bob_sess =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, bob).identity);
+    let mut bob_sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, database, bob)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
 
     run(
       &mut alice_sess,

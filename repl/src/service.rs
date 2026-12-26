@@ -173,7 +173,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       SnapshotAction::Export => tso,
     };
     let key = slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
-    let mut state = SlotState::new(name, req.plugin.as_ref(), LsnTsoCodec::end_lsn(tso));
+    let mut state = SlotState::try_new(name, req.plugin.as_ref(), LsnTsoCodec::end_lsn(tso))?;
     state.acquire(self.cfg.owner_id, now_ms, self.cfg.lease_ttl_ms)?;
     // Creation only assigns the first epoch; the lease stays free so another
     // `SO_REUSEPORT` core can claim the slot on `START_REPLICATION` or

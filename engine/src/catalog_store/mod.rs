@@ -8,7 +8,6 @@ mod load;
 mod matview;
 mod tier2_codec;
 mod txn;
-mod wire;
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TimeoutBudget, Tso};
 use anydb_catalog::{
@@ -22,14 +21,15 @@ use hipstr::LocalHipStr;
 
 pub(crate) use self::{
   acl::{
-    delete_obj_acl, delete_obj_owner, delete_table_acl_li, load_org_acl_li_at,
-    persist_db_acl_strict, persist_default_acl, persist_obj_acl, persist_obj_owner,
-    persist_role_default_role, persist_table_acl, strict_marker,
+    AclWriteSpec, AclWriteTarget, delete_obj_acl, delete_obj_owner, delete_table_acl_li,
+    load_org_acl_li_at, persist_acl_batch, persist_db_acl_strict, persist_default_acl,
+    persist_obj_acl, persist_obj_owner, persist_role_default_role, persist_table_acl,
+    strict_marker,
   },
   codec::{encode_policy_payload, encode_table_ext, encode_trigger_payload},
   ext_codec::{
-    GinKindDecoded, HnswKindDecoded, decode_gin_kind_raw, decode_hnsw_kind_raw,
-    encode_gin_kind_raw, encode_hnsw_kind_raw,
+    DecodedExtPayload, GinKindDecoded, HnswKindDecoded, decode_ext_payload, decode_gin_kind_raw,
+    decode_hnsw_kind_raw, encode_gin_kind_raw, encode_hnsw_kind_raw,
   },
   load::{load_database, load_schema_point, load_subscription_point_li, load_table_point_li},
   matview::{
@@ -44,10 +44,7 @@ use self::{
     encode_enum_payload, encode_publication_payload, encode_schema_payload, encode_seq_payload,
     encode_subscription_payload, encode_view_payload,
   },
-  ext_codec::{
-    DecodedExtPayload, decode_ext_payload, encode_c_func_payload, encode_extension_payload,
-    encode_routine_payload,
-  },
+  ext_codec::{encode_c_func_payload, encode_extension_payload, encode_routine_payload},
 };
 use crate::{
   Result,
@@ -81,6 +78,14 @@ pub(crate) struct LoadedPolicy {
   pub object_id: u64,
   pub table_id: u64,
   pub lower_name: String,
+  pub rls_policy: RlsPolicy,
+}
+
+/// Decoded policy entry of one schema reload retaining `policy_meta` for attachment.
+pub(crate) struct LoadedSchemaPolicy {
+  pub object_id: u64,
+  pub table_id: u64,
+  pub lower_name: String,
   pub policy_meta: PolicyMeta,
   pub rls_policy: RlsPolicy,
 }
@@ -107,7 +112,7 @@ pub(crate) struct LoadedSchema {
   pub pub_li: Vec<PublicationEntry>,
   pub sub_li: Vec<SubscriptionEntry>,
   pub trigger_li: Vec<LoadedTrigger>,
-  pub policy_li: Vec<LoadedPolicy>,
+  pub policy_li: Vec<LoadedSchemaPolicy>,
   pub routine_li: Vec<LoadedRoutine>,
   pub extension_li: Vec<(SchemaId, u64, PersistedExtension)>,
   pub c_func_li: Vec<(SchemaId, u64, PersistedCFunc)>,

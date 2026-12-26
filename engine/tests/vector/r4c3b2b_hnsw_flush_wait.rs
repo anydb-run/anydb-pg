@@ -12,7 +12,7 @@ use std::{error, rc::Rc};
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::SessionExecSpi;
 use anydb_spi_kv::{KeyRange, KvStore};
 use hio::MockRuntime;
@@ -81,7 +81,8 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
         )
         .await
         .map_err(|err| err.to_string())?;
-      let auth = auth_lookup(org.clone(), database.clone(), role)
+      let auth = try_auth_lookup(org.clone(), database.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
         .identity
         .clone();
       let engine = Rc::new(engine);
@@ -212,7 +213,8 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
         )
         .await
         .map_err(|err| err.to_string())?;
-      let auth = auth_lookup(org.clone(), database.clone(), role)
+      let auth = try_auth_lookup(org.clone(), database.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
         .identity
         .clone();
       let engine = Rc::new(engine);
@@ -313,7 +315,8 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
         )
         .await
         .map_err(|err| err.to_string())?;
-      let auth = auth_lookup(org.clone(), database.clone(), role)
+      let auth = try_auth_lookup(org.clone(), database.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
         .identity
         .clone();
       let engine = Rc::new(engine);

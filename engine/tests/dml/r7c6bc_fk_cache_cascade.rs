@@ -6,7 +6,7 @@ use std::{error, rc::Rc, thread};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -32,7 +32,10 @@ async fn setup_cluster_session(
       TimeoutCeiling::default(),
     )
     .await?;
-  let auth = auth_lookup(org, db, role).identity.clone();
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok((cluster, EmbedSqlSession::new(engine, auth)))
 }
 

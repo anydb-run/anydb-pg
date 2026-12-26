@@ -17,8 +17,12 @@ fn multi_database_isolation_for_extensions_and_indexes() -> TestResult {
       let db2 = node_a
         .create_database(OrgId::new(org.tenant_id), "iso_db2", role.role_id)
         .await?;
-      let auth1 = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
-      let auth2 = auth_lookup(org, db2, role).identity;
+      let auth1 = try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
+      let auth2 = try_auth_lookup(org, db2, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut sess1 = EmbedSqlSession::new(Rc::clone(&node_a), auth1.clone());
       let mut sess2 = EmbedSqlSession::new(Rc::clone(&node_a), auth2.clone());
 
@@ -135,8 +139,12 @@ fn extension_names_are_unique_per_database_across_schemas() -> TestResult {
         .create_database(OrgId::new(org.tenant_id), "xdb_db2", role.role_id)
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth1 = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
-      let auth2 = auth_lookup(org, db2, role).identity;
+      let auth1 = try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
+      let auth2 = try_auth_lookup(org, db2, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut sess1 = EmbedSqlSession::new(Rc::clone(&node_a), auth1.clone());
       let mut sess2 = EmbedSqlSession::new(Rc::clone(&node_a), auth2);
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth1.clone());
@@ -227,7 +235,9 @@ fn failed_builtin_extension_install_leaves_no_row() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(org, db, role).identity;
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity;
       let mut sess = EmbedSqlSession::new(Rc::clone(&node), auth.clone());
 
       let bad = try_exec(&mut sess, "CREATE EXTENSION hstore VERSION 'bogus'").await;
@@ -276,7 +286,7 @@ fn cross_node_plpgsql_function_conflict_and_replace() -> TestResult {
         .seed("plx_t", "plx_db", "plx_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(org, db, role).identity.clone();
+      let auth = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
 

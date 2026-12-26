@@ -12,7 +12,7 @@ use std::{error, rc::Rc};
 use anydb_base::{OrgId, PgDiag, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{KvErr, KvStore};
@@ -69,7 +69,7 @@ fn rl9_01_procedure_commit_then_rollback_preserves_extension_and_index() -> Test
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone()).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
 
     // 1. CREATE EXTENSION followed by COMMIT then ROLLBACK must survive.
@@ -84,7 +84,7 @@ fn rl9_01_procedure_commit_then_rollback_preserves_extension_and_index() -> Test
 
     let mut fresh = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone()).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
     let ext_rows = exec(
       &mut fresh,
@@ -186,7 +186,9 @@ fn rl9_01_procedure_commit_then_raise_preserves_extension() -> TestResult {
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec(
       &mut sess,
@@ -200,7 +202,12 @@ fn rl9_01_procedure_commit_then_raise_preserves_extension() -> TestResult {
       .expect_err("RAISE EXCEPTION must fail CALL");
     assert_eq!(err.sqlstate, "P0001");
 
-    let mut fresh = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut fresh = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let ext_rows = exec(
       &mut fresh,
       "SELECT extname FROM pg_extension WHERE extname = 'pg_trgm';",
@@ -230,7 +237,9 @@ fn rl9_02_subtxn_alter_ext_update_version_check_and_drop_fault_rollback() -> Tes
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     exec(&mut sess, "CREATE EXTENSION pg_trgm;")
@@ -290,7 +299,7 @@ fn rl9_02_subtxn_alter_ext_update_version_check_and_drop_fault_rollback() -> Tes
       .expect_err("DROP EXTENSION must propagate storage delete error");
     assert_ne!(drop_err.sqlstate, "00000");
 
-    let scope = engine.plugin_scope(OrgId::new(org.tenant_id), db.db_id);
+    let scope = engine.try_plugin_scope(OrgId::new(org.tenant_id), db.db_id)?;
     assert!(
       engine
         .plugin_reg()

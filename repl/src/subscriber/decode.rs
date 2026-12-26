@@ -400,74 +400,19 @@ pub(crate) fn relation_column(
 
 /// Parses one tab-delimited text COPY line with PostgreSQL escapes.
 pub fn parse_text_copy_line(line: &[u8], expected_col_cnt: usize) -> Result<InboundRow> {
-  let mut value_li = Vec::with_capacity(expected_col_cnt);
-  for raw_field in line.split(|byte| *byte == b'\t') {
-    if raw_field == b"\\N" {
-      value_li.push(None);
-    } else {
-      let mut out = Vec::with_capacity(raw_field.len());
-      let mut idx = 0_usize;
-      while idx < raw_field.len() {
-        if raw_field[idx] == b'\\' && idx + 1 < raw_field.len() {
-          idx += 1;
-          match raw_field[idx] {
-            b'n' => out.push(b'\n'),
-            b'r' => out.push(b'\r'),
-            b't' => out.push(b'\t'),
-            b'b' => out.push(8),
-            b'f' => out.push(12),
-            b'v' => out.push(11),
-            b'\\' => out.push(b'\\'),
-            b'0'..=b'7' => {
-              let mut val = raw_field[idx] - b'0';
-              for _ in 0..2 {
-                if let Some(&next) = raw_field.get(idx + 1)
-                  && matches!(next, b'0'..=b'7')
-                {
-                  idx += 1;
-                  val = val.wrapping_mul(8).wrapping_add(next - b'0');
-                } else {
-                  break;
-                }
-              }
-              out.push(val);
-            }
-            b'x' => {
-              if let Some(first) = raw_field
-                .get(idx + 1)
-                .copied()
-                .and_then(pg_bytea::hex_digit)
-              {
-                idx += 1;
-                let mut val = first;
-                if let Some(second) = raw_field
-                  .get(idx + 1)
-                  .copied()
-                  .and_then(pg_bytea::hex_digit)
-                {
-                  idx += 1;
-                  val = (val << 4) | second;
-                }
-                out.push(val);
-              } else {
-                out.push(b'x');
-              }
-            }
-            other => out.push(other),
-          }
-        } else {
-          out.push(raw_field[idx]);
-        }
-        idx += 1;
-      }
-      value_li.push(Some(out));
-    }
-  }
-  if value_li.len() != expected_col_cnt {
+  let mut decoder = pg_copy_wire::TextCopyDecoder::new(pg_copy_wire::TextCopyOpt::text());
+  let mut row_buf = pg_copy_wire::TextRowBuf::new();
+  let got = decoder
+    .next_record_final_buf_into(line, &mut row_buf)
+    .map_err(|err| Error::Protocol(err.to_string()))?;
+  if !got || row_buf.len() != expected_col_cnt {
     return Err(Error::Protocol("text COPY field count mismatch".into()));
   }
   Ok(InboundRow {
-    value_li,
+    value_li: row_buf
+      .iter()
+      .map(|field| field.map(<[u8]>::to_vec))
+      .collect(),
     binary_li: vec![false; expected_col_cnt],
   })
 }

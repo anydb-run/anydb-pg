@@ -15,7 +15,7 @@ use anydb_spi_tenant::SessionIdentity;
 use crate::{
   auth::role_member_pair_li,
   catalog_store, engine,
-  engine::{EngineCtx, PUBLIC_ROLE_ID, TableAclDelta, TableAclGrant, TableAclUpdate, seed_id},
+  engine::{EngineCtx, PUBLIC_ROLE_ID, TableAclGrant, TableAclUpdate, seed_id},
   sql::exec_bridge::store_diag,
 };
 
@@ -160,31 +160,6 @@ pub(crate) async fn copy_acl<B: KvStore + Clone + 'static>(
   .await
   .map_err(store_diag)?;
   sync_local(engine, org_id, dst_db_id, acl_id, &merged_li);
-  Ok(())
-}
-
-/// Applies one `GRANT`/`REVOKE EXECUTE` delta to a routine ACL record.
-pub(crate) async fn apply_execute_delta<B: KvStore + Clone + 'static>(
-  engine: &EngineCtx<B>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  sig_text: &str,
-  delta_li: Vec<TableAclDelta>,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  ensure_default_acl(engine, org_id, db_id, sig_text, false, budget).await?;
-  let acl_id = acl_table_id(sig_text);
-  let merged_li = catalog_store::persist_table_acl(
-    &engine.catalog.kv,
-    org_id,
-    db_id,
-    acl_id,
-    TableAclUpdate::DeltaList(delta_li),
-    budget,
-  )
-  .await
-  .map_err(store_diag)?;
-  sync_local(engine, org_id, db_id, acl_id, &merged_li);
   Ok(())
 }
 

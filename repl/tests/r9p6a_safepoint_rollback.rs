@@ -319,7 +319,8 @@ fn failed_safe_point_rollback_preserves_a_concurrent_owner() {
   let backend = MockBackend::new();
   backend.set_tso(1_000);
   let key = slot_key(1, 1, "slot_c");
-  let mut new_owner = SlotState::new("slot_c", "pgoutput", LsnTsoCodec::end_lsn(1_000));
+  let mut new_owner = SlotState::try_new("slot_c", "pgoutput", LsnTsoCodec::end_lsn(1_000))
+    .expect("valid slot state");
   new_owner.lease_epoch = 2;
   new_owner.lease_owner = 77;
   new_owner.lease_until_ms = 9_999_999;
@@ -351,7 +352,7 @@ fn failed_safe_point_rollback_preserves_a_concurrent_owner() {
 fn apply_row_failure_discards_the_half_open_transaction() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  let slot = SlotState::new("slot_e", "pgoutput", 0);
+  let slot = SlotState::try_new("slot_e", "pgoutput", 0).expect("valid slot state");
   backend.inner.borrow_mut().row_map.insert(
     slot_key(1, 1, "slot_e"),
     slot.encode().expect("encode slot"),

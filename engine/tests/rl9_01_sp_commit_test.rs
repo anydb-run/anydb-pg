@@ -5,7 +5,7 @@ use std::{error, rc::Rc, slice};
 
 use anydb_base::{OrgId, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -57,7 +57,7 @@ fn sp_commit_splits_committed_ext_and_index_from_subsequent_rollback() -> TestRe
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone()).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
 
     for sql in [
@@ -90,7 +90,7 @@ fn sp_commit_splits_committed_ext_and_index_from_subsequent_rollback() -> TestRe
       .map_err(diag_err)?;
 
     let mut fresh =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org.clone(), db.clone(), role).identity);
+      EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity);
     let audit = run_sql(&mut fresh, "SELECT committed_cnt, rolled_cnt, sim_ok FROM sp_audit;")
       .await
       .map_err(diag_err)?;
@@ -167,7 +167,9 @@ fn sp_commit_survives_post_commit_exception_with_both_ext_and_index() -> TestRes
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     for sql in [
@@ -192,7 +194,9 @@ fn sp_commit_survives_post_commit_exception_with_both_ext_and_index() -> TestRes
 
     let mut fresh = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let ext = run_sql(
       &mut fresh,
@@ -240,7 +244,7 @@ fn sp_uncommitted_ext_and_index_reverted_on_rollback_without_commit() -> TestRes
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone()).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
 
     for sql in [
@@ -260,7 +264,7 @@ fn sp_uncommitted_ext_and_index_reverted_on_rollback_without_commit() -> TestRes
       .map_err(diag_err)?;
 
     let mut fresh =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org.clone(), db.clone(), role).identity);
+      EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity);
     let ext = run_sql(
       &mut fresh,
       "SELECT extname FROM pg_extension WHERE extname = 'pg_trgm';",

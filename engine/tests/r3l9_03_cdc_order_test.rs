@@ -11,12 +11,12 @@ use core::{
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_cdc::{CdcChange, CdcChangeBatch, PipelineCfg};
+use anydb_cdc::{CdcChange, CdcChangeBatch, InvalidationKey, PipelineCfg, WatchPayload};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, AnyDbInstance, CreateRoleSpec, EmbedSqlSession, EngineCtx,
   Error as AnydbError,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
 };
 use anydb_pg_proto::SqlSessionSpi;
@@ -391,7 +391,7 @@ fn r3l9_03_tenant_cdc_apply_failure_surfaces_gap_instead_of_swallowing() -> Test
     let raw_scoped = cluster.scoped(ks.clone());
     let ctrl = TenantReadCtrl::default();
     let store = CtrlKvStore {
-      inner: raw_scoped,
+      inner: raw_scoped.clone(),
       ctrl: ctrl.clone(),
     };
     let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
@@ -407,6 +407,10 @@ fn r3l9_03_tenant_cdc_apply_failure_surfaces_gap_instead_of_swallowing() -> Test
     engine.tenant_plane().load_gate(tid).await?;
     assert!(engine.revoke_status(org_id).complete);
 
+    let admin_plane = TenantPlane::new(raw_scoped)?;
+    admin_plane.set_suspended(TenantId::ROOT, tid, true).await?;
+    assert!(!engine.tenant_plane().cached_gate(tid).suspended);
+
     ctrl.fail_next.set(true);
     BATCH_QUEUE.with(|q| {
       q.borrow_mut()
@@ -417,17 +421,18 @@ fn r3l9_03_tenant_cdc_apply_failure_surfaces_gap_instead_of_swallowing() -> Test
       yield_now().await;
     }
 
-    let err = instance
-      .infra_tick()
-      .await
-      .expect_err("failed tenant apply_cdc must surface instead of being swallowed");
+    let err = match instance.infra_tick().await {
+      Err(err) => err,
+      Ok(_) => {
+        return Err("failed tenant apply_cdc must surface instead of being swallowed".into());
+      }
+    };
     assert!(matches!(err, AnydbError::Cdc(_)));
     assert!(
       !engine.revoke_status(org_id).complete,
       "failed tenant apply_cdc must leave CDC gap open until recovery"
     );
 
-    ctrl.fail_next.set(false);
     BATCH_QUEUE.with(|q| {
       q.borrow_mut().push_back(CdcChangeBatch {
         slot: KeyspaceSlot::Sys,
@@ -435,8 +440,34 @@ fn r3l9_03_tenant_cdc_apply_failure_surfaces_gap_instead_of_swallowing() -> Test
         change_li: Vec::new(),
       });
     });
+    let retry_err = match instance.infra_tick().await {
+      Err(err) => err,
+      Ok(_) => {
+        return Err(
+          "empty batch must not close CDC gap while target tenant replay still fails".into(),
+        );
+      }
+    };
+    assert!(matches!(retry_err, AnydbError::Cdc(_)));
+    assert!(
+      !engine.revoke_status(org_id).complete,
+      "empty batch must not leave stale suspended=false behind a closed CDC gap"
+    );
+
+    ctrl.fail_next.set(false);
+    BATCH_QUEUE.with(|q| {
+      q.borrow_mut().push_back(CdcChangeBatch {
+        slot: KeyspaceSlot::Sys,
+        resolved_ts: Tso::new(302),
+        change_li: Vec::new(),
+      });
+    });
     instance.infra_tick().await?;
     assert!(engine.revoke_status(org_id).complete);
+    assert!(
+      engine.tenant_plane().cached_gate(tid).suspended,
+      "recovery empty batch must replay failed tenant and observe suspended=true"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -476,7 +507,7 @@ fn r3l9_03_corrupt_principal_row_revokes_fail_closed_and_dedups_user_revokes() -
         None,
       ))
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), eve_role.clone()).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), eve_role.clone())?.identity;
     let mut eve_session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let abort = AbortSource::new();
     eve_session
@@ -532,6 +563,183 @@ fn r3l9_03_corrupt_principal_row_revokes_fail_closed_and_dedups_user_revokes() -
         )
         .await
         .is_err()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r3l9_03_multicore_broadcasts_all_invalidation_on_tenant_cdc_failure_and_saturation() -> TestResult
+{
+  BATCH_QUEUE.with(|q| q.borrow_mut().clear());
+  Runtime::new()?.block_on(async {
+    let cluster = MockKvCluster::new();
+    let cfg = AnyDbConfig {
+      worker_core_cnt: 2,
+      ..AnyDbConfig::default()
+    };
+    let ks = cluster.register_keyspace(&cfg.keyspace)?;
+    let ctrl = TenantReadCtrl::default();
+    let store = CtrlKvStore {
+      inner: cluster.scoped(ks.clone()),
+      ctrl: ctrl.clone(),
+    };
+    let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
+    let mut instance: AnyDbInstance<CtrlKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
+      .build_with_engine(engine, Tso::ZERO)
+      .await?;
+    let engine = instance.engine_handle();
+    let (org, _db, _role) = engine
+      .seed("mc_t", "mc_db", "admin", TimeoutCeiling::default())
+      .await?;
+    let tid = TenantId::new(org.tenant_id).ok_or("zero tenant")?;
+    engine.tenant_plane().load_gate(tid).await?;
+    for core in 1..instance.core_cnt() {
+      let _ = instance.drain_watch(core);
+    }
+
+    ctrl.fail_next.set(true);
+    BATCH_QUEUE.with(|q| {
+      q.borrow_mut()
+        .push_back(tenant_put_batch(tid.get(), Tso::new(500)))
+    });
+    instance.infra_tick().await?;
+    for _ in 0..8 {
+      yield_now().await;
+    }
+    let err = match instance.infra_tick().await {
+      Err(err) => err,
+      Ok(_) => return Err("apply failure must trigger gap recovery".into()),
+    };
+    assert!(matches!(err, AnydbError::Cdc(_)));
+    for core in 1..instance.core_cnt() {
+      let events = instance.drain_watch(core);
+      assert!(
+        events
+          .iter()
+          .any(|ev| matches!(ev.payload, WatchPayload::Invalidation(InvalidationKey::All))),
+        "worker core {core} must receive InvalidationKey::All on apply_cdc failure"
+      );
+    }
+
+    ctrl.fail_next.set(false);
+    BATCH_QUEUE.with(|q| {
+      q.borrow_mut().push_back(CdcChangeBatch {
+        slot: KeyspaceSlot::Sys,
+        resolved_ts: Tso::new(501),
+        change_li: Vec::new(),
+      });
+    });
+    instance.infra_tick().await?;
+    for core in 1..instance.core_cnt() {
+      let _ = instance.drain_watch(core);
+    }
+
+    // Pause the worker on one tenant task, then saturate all 64 FIFO slots.
+    ctrl.pause_next.set(true);
+    BATCH_QUEUE.with(|q| {
+      q.borrow_mut()
+        .push_back(tenant_put_batch(tid.get(), Tso::new(502)))
+    });
+    instance.infra_tick().await?;
+    ctrl.hit_notify.notified().await;
+
+    let mut sat_changes = Vec::with_capacity(65 * 64);
+    for idx in 1..=(65 * 64_u64) {
+      let synth_org = 10_000 + idx;
+      let handle = TenantRowKey {
+        tenant_id: synth_org,
+      }
+      .to_handle();
+      sat_changes.push(CdcChange::put(
+        colocated_key(synth_org, TenantRow::TABLE.get(), &handle),
+        vec![b'x'],
+        Tso::ZERO,
+        Tso::new(503 + idx),
+      ));
+    }
+    for (batch_idx, chunk) in sat_changes.chunks(64).enumerate() {
+      BATCH_QUEUE.with(|q| {
+        q.borrow_mut().push_back(CdcChangeBatch {
+          slot: KeyspaceSlot::Sys,
+          resolved_ts: Tso::new(10_000 + batch_idx as u64),
+          change_li: chunk.to_vec(),
+        });
+      });
+    }
+    // Drain worker invalidation rings between ticks (simulating active worker cores)
+    // so `org_revocation_blocked()` does not stall `infra_tick` before batch 65.
+    let mut sat_err = None;
+    for _ in 0..80 {
+      for core in 1..instance.core_cnt() {
+        let _ = instance.drain_watch(core);
+      }
+      if let Err(err) = instance.infra_tick().await {
+        sat_err = Some(err);
+        break;
+      }
+    }
+    let sat_err = sat_err.ok_or("queue saturation must surface CDC gap recovery")?;
+    assert!(matches!(sat_err, AnydbError::Cdc(_)));
+    for core in 1..instance.core_cnt() {
+      let events = instance.drain_watch(core);
+      assert!(
+        events
+          .iter()
+          .any(|ev| matches!(ev.payload, WatchPayload::Invalidation(InvalidationKey::All))),
+        "worker core {core} must receive InvalidationKey::All on queue saturation"
+      );
+    }
+    ctrl.resume_notify.notify_one();
+    for _ in 0..8 {
+      yield_now().await;
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r3l9_03_instance_drop_stops_worker_without_retaining_plane_rc() -> TestResult {
+  BATCH_QUEUE.with(|q| q.borrow_mut().clear());
+  Runtime::new()?.block_on(async {
+    let cluster = MockKvCluster::new();
+    let cfg = AnyDbConfig::default();
+    let ks = cluster.register_keyspace(&cfg.keyspace)?;
+    let ctrl = TenantReadCtrl::default();
+    let store = CtrlKvStore {
+      inner: cluster.scoped(ks.clone()),
+      ctrl: ctrl.clone(),
+    };
+    let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
+    let mut instance: AnyDbInstance<CtrlKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
+      .build_with_engine(engine, Tso::ZERO)
+      .await?;
+    let engine = instance.engine_handle();
+    let plane_weak = Rc::downgrade(engine.tenant_plane());
+    let (org, _db, _role) = engine
+      .seed("drop_t", "drop_db", "admin", TimeoutCeiling::default())
+      .await?;
+    let tid = TenantId::new(org.tenant_id).ok_or("zero tenant")?;
+    engine.tenant_plane().load_gate(tid).await?;
+
+    ctrl.pause_next.set(true);
+    BATCH_QUEUE.with(|q| {
+      q.borrow_mut()
+        .push_back(tenant_put_batch(tid.get(), Tso::new(600)))
+    });
+    instance.infra_tick().await?;
+    ctrl.hit_notify.notified().await;
+
+    drop(engine);
+    drop(instance);
+    for _ in 0..8 {
+      yield_now().await;
+    }
+    assert!(
+      plane_weak.upgrade().is_none(),
+      "dropping AnyDbInstance must stop the tenant CDC worker and release all Rc<TenantPlane> refs"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

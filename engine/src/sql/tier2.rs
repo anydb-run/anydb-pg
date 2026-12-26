@@ -2,7 +2,7 @@
 
 use core::mem::take;
 
-use anydb_base::DatabaseId;
+use anydb_base::{DatabaseId, cold_stack};
 use anydb_pg_parser::{Literal, Parsed, StmtId};
 use anydb_pg_plpgsql::{CallCfg, FunctionKind};
 use anydb_spi_kv::KvStore;
@@ -77,17 +77,17 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       result_fmt_li,
     } = req;
     let (org_id, db_id) = self.scope_ids();
-    pinned(|| self.engine.ensure_db_loaded(org_id, db_id, budget))
+    cold_stack(self.engine.ensure_db_loaded(org_id, db_id, budget))
       .await
       .map_err(store_diag)?;
     match parsed_ast.stmt(stmt_id) {
       Stmt::Do(_) => {
         match classify_do(text) {
           ClassifiedDo::Session(plan) => {
-            pinned(|| self.do_session_run(&plan, budget, abort)).await?
+            cold_stack(self.do_session_run(&plan, budget, abort)).await?
           }
           ClassifiedDo::Pl(preflight_ddl_li) => {
-            pinned(|| self.run_pl_with_args(text, None, &preflight_ddl_li, budget, abort)).await?;
+            cold_stack(self.run_pl_with_args(text, None, &preflight_ddl_li, budget, abort)).await?;
           }
         }
         self.reset_output();
@@ -117,15 +117,13 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err))?;
           let routine_schema_id =
             ddl::schema_id_for_name(&self.engine, &self.identity.auth, &sig.schema)?;
-          pinned(|| {
-            ddl::require_schema_create(
-              &self.engine,
-              &self.identity.auth,
-              routine_schema_id,
-              &sig.schema,
-              budget,
-            )
-          })
+          cold_stack(ddl::require_schema_create(
+            &self.engine,
+            &self.identity.auth,
+            routine_schema_id,
+            &sig.schema,
+            budget,
+          ))
           .await?;
           // The latest staged definition of this signature carries the creator
           // role captured when it was replaced or created in this transaction.
@@ -144,16 +142,14 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           let live_row = if local_exists {
             None
           } else {
-            pinned(|| {
-              live_routine_info(
-                &self.engine.catalog.kv,
-                org_id,
-                db_id,
-                routine_schema_id,
-                &sig_text,
-                budget,
-              )
-            })
+            cold_stack(live_routine_info(
+              &self.engine.catalog.kv,
+              org_id,
+              db_id,
+              routine_schema_id,
+              &sig_text,
+              budget,
+            ))
             .await
             .map_err(store_diag)?
           };
@@ -178,15 +174,13 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             ));
           }
           if replace && (local_exists || live_object_id.is_some()) {
-            pinned(|| {
-              ddl::require_routine_replace_owner(
-                &self.engine,
-                &self.identity.auth,
-                &sig_text,
-                existing_owner,
-                budget,
-              )
-            })
+            cold_stack(ddl::require_routine_replace_owner(
+              &self.engine,
+              &self.identity.auth,
+              &sig_text,
+              existing_owner,
+              budget,
+            ))
             .await?;
           }
           // Appending keeps savepoint truncation exact: rolling back to a mark
@@ -202,7 +196,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             owner_role_id: existing_owner
               .unwrap_or(RoleId::new(self.identity.auth.principal_id.get())),
           };
-          pinned(|| self.begin_routine_stage(budget)).await?;
+          cold_stack(self.begin_routine_stage(budget)).await?;
           self.txn.pending_routine_li.push(entry);
           self.output.out_tag = String::from(if is_fn {
             "CREATE FUNCTION"
@@ -211,10 +205,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           });
           if self.txn.state != TransactionStatus::InTransaction {
             if let Some(txn_rc) = self.txn.shared.take()
-              && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
+              && let Err(err) = cold_stack(self.commit_txn(txn_rc, budget)).await
             {
               self.clear_pending_routine();
-              let _ = pinned(|| self.abort_statement()).await;
+              let _ = cold_stack(self.abort_statement()).await;
               return Err(err);
             }
             self.release_xact_advisory().await;
@@ -241,7 +235,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           .tier2
           .has_function_in(org_id, db_id, &name, &search_path)
         {
-          pinned(|| self.refresh_stale_catalog_if_idle(budget)).await?;
+          cold_stack(self.refresh_stale_catalog_if_idle(budget)).await?;
           if !self
             .engine
             .tier2
@@ -255,9 +249,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         }
         let parsed_arg_li = extract_routine_arg_li(&parsed_ast.arena, call.arg_li, text);
         let arg_li =
-          pinned(|| self.eval_parsed_routine_arg_li(&parsed_arg_li, param_li, budget, abort))
+          cold_stack(self.eval_parsed_routine_arg_li(&parsed_arg_li, param_li, budget, abort))
             .await?;
-        pinned(|| self.run_pl_with_args(text, Some((&name, arg_li)), &[], budget, abort)).await?;
+        cold_stack(self.run_pl_with_args(text, Some((&name, arg_li)), &[], budget, abort)).await?;
         self.output.out_tag = String::from("CALL");
         return Ok(true);
       }
@@ -300,7 +294,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             false
           } else {
             let arg_li =
-              pinned(|| self.eval_parsed_routine_arg_li(&parsed_arg_li, param_li, budget, abort))
+              cold_stack(self.eval_parsed_routine_arg_li(&parsed_arg_li, param_li, budget, abort))
                 .await?;
             let matched = sql_cand_li.is_empty()
               || self
@@ -314,7 +308,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           if use_pl {
             let arg_li = evaluated_arg_li.unwrap_or_default();
             let scalar =
-              pinned(|| self.run_pl_with_args(text, Some((&name, arg_li)), &[], budget, abort))
+              cold_stack(self.run_pl_with_args(text, Some((&name, arg_li)), &[], budget, abort))
                 .await?;
             let value = scalar.unwrap_or(OwnedDatum::Null);
             let ty = value_type(&value);
@@ -331,24 +325,22 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           }
           let mut needs_live = false;
           for sql_routine in &sql_cand_li {
-            if pinned(|| self.sql_routine_needs_live_host(sql_routine, budget)).await? {
+            if cold_stack(self.sql_routine_needs_live_host(sql_routine, budget)).await? {
               needs_live = true;
               break;
             }
           }
           if needs_live {
-            pinned(|| {
-              self.run_sql_routine(SqlRoutineCallReq {
-                name: &name,
-                search_path: &search_path,
-                parsed_arg_li: &parsed_arg_li,
-                evaluated_arg_li,
-                budget,
-                abort,
-                param_li,
-                result_fmt_li,
-              })
-            })
+            cold_stack(self.run_sql_routine(SqlRoutineCallReq {
+              name: &name,
+              search_path: &search_path,
+              parsed_arg_li: &parsed_arg_li,
+              evaluated_arg_li,
+              budget,
+              abort,
+              param_li,
+              result_fmt_li,
+            }))
             .await?;
             return Ok(true);
           }
@@ -406,12 +398,12 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           // The standalone `NOTIFY` owns one implicit statement transaction, so
           // the durable log row commits atomically with the notification instead
           // of a separate error-swallowing auxiliary transaction.
-          let txn = pinned(|| self.begin_txn_with(budget, self.default_isolation_level())).await?;
+          let txn = cold_stack(self.begin_txn_with(budget, self.default_isolation_level())).await?;
           self.txn.shared = Some(Rc::new(Mutex::new(txn)));
           let Some(txn_rc) = self.txn.shared.take() else {
             return Err(internal("transaction was not started"));
           };
-          if let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await {
+          if let Err(err) = cold_stack(self.commit_txn(txn_rc, budget)).await {
             self.txn.notify_buf.rollback();
             return Err(err);
           }
@@ -447,7 +439,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let explicit = self.txn.state == TransactionStatus::InTransaction;
     if self.txn.shared.is_none() {
       self.txn.shared = Some(Rc::new(Mutex::new(
-        pinned(|| self.begin_txn_with(budget, self.default_isolation_level())).await?,
+        cold_stack(self.begin_txn_with(budget, self.default_isolation_level())).await?,
       )));
     }
     let Some(txn_rc) = self.txn.shared.clone() else {
@@ -482,15 +474,13 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let (routine_auth, routine_bypass) = match &resolved_routine {
       Some((sig_key, compiled)) if compiled.security_definer => {
         let sig_text = sig_key.sig_text();
-        pinned(|| {
-          definer_identity(
-            &self.engine,
-            &self.identity.auth,
-            &sig_text,
-            self.env.stmt_now_micro,
-            budget,
-          )
-        })
+        cold_stack(definer_identity(
+          &self.engine,
+          &self.identity.auth,
+          &sig_text,
+          self.env.stmt_now_micro,
+          budget,
+        ))
         .await?
       }
       _ => (self.identity.auth.clone(), self.identity.bypass_rls),
@@ -500,32 +490,33 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       ddl::preflight_ddl_li(&self.engine, &routine_auth, &search_li, preflight_ddl_li)?;
     }
     let mut host =
-      pinned(|| self.build_routine_host(txn_rc, routine_auth, routine_bypass, budget, abort))
+      cold_stack(self.build_routine_host(txn_rc, routine_auth, routine_bypass, budget, abort))
         .await?;
     let cfg = CallCfg::top_level_call(explicit);
     let eval_guard = SequenceEvalGuard::new(Rc::clone(&self.sequence));
     let scalar = loop {
       let res = match &resolved_routine {
-        Some((_, compiled)) => pinned(|| {
-          self
-            .engine
-            .tier2
-            .invoke_compiled_with_host(compiled, &arg_li, &mut host, cfg)
-        })
-        .await
-        .map(|cr| cr.scalar),
-        None => pinned(|| self.engine.tier2.run_do_with_host(text, &mut host, cfg))
+        Some((_, compiled)) => self
+          .engine
+          .tier2
+          .invoke_compiled_with_host(compiled, &arg_li, &mut host, cfg)
+          .await
+          .map(|cr| cr.scalar),
+        None => self
+          .engine
+          .tier2
+          .run_do_with_host(text, &mut host, cfg)
           .await
           .map(|_| None),
       };
       match res {
         Ok(scalar) => break scalar,
         Err(Tier2Error::SequenceRefill) => {
-          if let Err(err) = pinned(|| {
+          if let Err(err) = cold_stack(
             self
               .engine
-              .refill_sequence_pending_for(&self.sequence, budget)
-          })
+              .refill_sequence_pending_for(&self.sequence, budget),
+          )
           .await
           {
             return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
@@ -542,7 +533,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             self.plan.cached_catalog = None;
           }
           if (host.txn_ended.get() || !explicit)
-            && let Err(cleanup_err) = pinned(|| self.reset_txn_after_abort(budget, true)).await
+            && let Err(cleanup_err) = cold_stack(self.reset_txn_after_abort(budget, true)).await
           {
             log::debug!("aborted routine cleanup reported: {cleanup_err:?}");
           }
@@ -553,17 +544,17 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     drop(eval_guard);
     let host_ended = host.txn_ended.get();
     if let Err(err) =
-      pinned(|| self.finish_host_effects(&host, budget, abort, explicit && !host_ended)).await
+      cold_stack(self.finish_host_effects(&host, budget, abort, explicit && !host_ended)).await
     {
       if (host_ended || !explicit)
-        && let Err(cleanup_err) = pinned(|| self.reset_txn_after_abort(budget, true)).await
+        && let Err(cleanup_err) = cold_stack(self.reset_txn_after_abort(budget, true)).await
       {
         log::debug!("aborted routine cleanup reported: {cleanup_err:?}");
       }
       return Err(err);
     }
     if host_ended || !explicit {
-      pinned(|| {
+      cold_stack(
         self.finish_autocommit_txn(txn::control::AutocommitFinishReq {
           budget,
           abort,
@@ -571,8 +562,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           fence_armed: false,
           fast_committed: false,
           clear_cursors: true,
-        })
-      })
+        }),
+      )
       .await?;
     }
     Ok(scalar)
@@ -635,7 +626,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     abort: &AbortToken,
   ) -> PgResult<EmbedRoutineHost<B>> {
     self.ensure_plugin_txn();
-    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    let catalog = cold_stack(self.catalog_snapshot(budget)).await?;
     let stmt_read_ts = txn_rc.lock().await.stmt_read_ts();
     let (org_id, db_id) = self.scope_ids();
     Ok(EmbedRoutineHost::<B>::new(HostReq::<B> {

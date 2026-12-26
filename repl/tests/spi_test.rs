@@ -287,7 +287,7 @@ fn sink_encodes_a_logical_batch_and_arms_the_safe_point() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   let cfg = config();
-  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  let mut slot = SlotState::try_new("slot_a", "pgoutput", 0).expect("valid slot state");
   slot
     .acquire(cfg.owner_id, 1, cfg.lease_ttl_ms)
     .expect("acquire");

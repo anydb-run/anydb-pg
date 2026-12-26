@@ -43,7 +43,9 @@ fn gin_interleaved_transactions_keep_db_balance_and_zero_owner_keys() -> TestRes
       )
       .await
       .map_err(|err| err.to_string())?;
-    let mut auth_a = auth_lookup(org.clone(), db.clone(), role).identity;
+    let mut auth_a = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     auth_a.principal_id = PrincipalId::new(101).expect("principal");
     let mut auth_b = auth_a.clone();
     auth_b.principal_id = PrincipalId::new(102).expect("principal");
@@ -94,7 +96,7 @@ fn large_hnsw_flush_does_not_scan_the_whole_prefix() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let mut auth = try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity;
     auth.principal_id = anydb_spi_type::PrincipalId::new(101).ok_or("zero principal")?;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [

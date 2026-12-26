@@ -12,7 +12,7 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_net::{encode_pid, pid_node_id};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx,
-  auth::auth_lookup,
+  auth::try_auth_lookup,
   cluster::{EmbedCancelListener, EmbedNotifyListener},
 };
 use anydb_pg_proto::SqlSessionSpi;
@@ -75,7 +75,10 @@ fn cancel_listener_rebuilds_after_terminal_cdc_error() -> TestResult {
         )
         .await?;
 
-      let auth = auth_lookup(org, db, role).identity.clone();
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let pid = encode_pid(node_b.node_id_wire(), 0, 4244);
       let mut sess = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       sess.set_backend_pid(pid);
@@ -118,7 +121,10 @@ fn notify_listener_rebuilds_after_terminal_cdc_error() -> TestResult {
         .seed("nrbl_t", "nrbl_db", "nrbl_u", TimeoutCeiling::default())
         .await?;
 
-      let auth = auth_lookup(org, db, role).identity.clone();
+      let auth = try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity
+        .clone();
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
       exec(&mut listener_sess, "LISTEN rebuild_chan").await?;

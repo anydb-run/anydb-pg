@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::try_auth_lookup,
   cdc_feed::BackgroundCdcFeed,
 };
 use anydb_pg_proto::{BindReq, FormatCode, SqlSessionSpi};
@@ -173,7 +173,9 @@ fn pg2_01_autocommit_point_update_interleaved_before_txn_begin_preserves_lost_up
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let budget = TimeoutBudget::empty();
@@ -339,7 +341,9 @@ fn pg2_01_autocommit_hot_row_concurrent_accum_conserves_updates() -> TestResult 
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut setup = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new().token();

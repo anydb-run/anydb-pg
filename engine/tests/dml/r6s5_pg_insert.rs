@@ -5,7 +5,7 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
@@ -38,7 +38,10 @@ async fn new_session() -> Result<
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok((instance, EmbedSqlSession::new(engine, auth), metric))
 }
 
@@ -117,8 +120,8 @@ fn r6s5_pg_insert_and_copy_batch_probe_counts_and_equivalence() -> TestResult {
       .await?;
 
       // 1-row fast path uses 0 probe rounds; 2-row uses 1 round; 1024-row uses 8 rounds.
-      // Under R2L8_01, each commit adds 1 `batch_get` on `table_ddl_fence_key` while
-      // hot-leased `SchemaValidator` keeps `obj_key` (`meta_obj_get_cnt`) at 0.
+      // Hot-leased `SchemaValidator` skips both `obj_key` (`meta_obj_get_cnt`) and
+      // `table_ddl_fence_key` reads on `t_ins` commit.
       for (cnt, expected_round) in [(1_usize, 0_u64), (2, 1), (1024, 8)] {
         exec_ok(&mut session, "DELETE FROM t_ins").await?;
         exec_ok(&mut session, "DELETE FROM t_cp").await?;
@@ -133,10 +136,10 @@ fn r6s5_pg_insert_and_copy_batch_probe_counts_and_equivalence() -> TestResult {
         );
         assert_eq!(
           ddl_fence_get_cnt(&metric),
-          1,
-          "commit must read table_ddl_fence_key once"
+          0,
+          "hot-leased commit must skip table_ddl_fence_key reads"
         );
-        assert_eq!(metric.batch_get_req_cnt.get(), expected_round + 1);
+        assert_eq!(metric.batch_get_req_cnt.get(), expected_round);
 
         let copy_buf = build_copy_payload(1, cnt);
         metric.reset();
@@ -156,8 +159,7 @@ fn r6s5_pg_insert_and_copy_batch_probe_counts_and_equivalence() -> TestResult {
         assert_eq!(copied, u64::try_from(cnt).unwrap_or(0));
         // The first non-pristine write to `t_cp` verifies its schema fence once
         // (+1 batch_get on obj_key); later COPY rounds skip obj_key via the
-        // verified node-lease proof, while R2L8_01 adds 1 `table_ddl_fence_key`
-        // `batch_get` per commit.
+        // verified node-lease proof, with zero `table_ddl_fence_key` reads.
         assert_eq!(
           metric.meta_obj_get_cnt.get(),
           u64::from(cnt == 1),
@@ -165,13 +167,13 @@ fn r6s5_pg_insert_and_copy_batch_probe_counts_and_equivalence() -> TestResult {
         );
         assert_eq!(
           ddl_fence_get_cnt(&metric),
-          1,
-          "COPY commit must read table_ddl_fence_key once"
+          0,
+          "COPY commit must skip table_ddl_fence_key reads"
         );
         let expected_copy_round = if cnt == 1 {
-          expected_round + 2
-        } else {
           expected_round + 1
+        } else {
+          expected_round
         };
         assert_eq!(metric.batch_get_req_cnt.get(), expected_copy_round);
       }
@@ -250,8 +252,8 @@ fn r6s5_pg_insert_select_returning_over_chunk_and_partition() -> TestResult {
       )
       .await?;
       // 12 batch probe rounds (ceil(1500/128)) + 4 first-write checks on
-      // unverified `dst_t` (1 schema fence batch_get + 3 durable table-lock checks)
-      // + 1 R2L8_01 `table_ddl_fence_key` batch_get on commit.
+      // unverified `dst_t` (1 schema fence batch_get + 3 durable table-lock checks),
+      // with zero `table_ddl_fence_key` reads.
       assert_eq!(
         metric.meta_obj_get_cnt.get(),
         1,
@@ -259,13 +261,13 @@ fn r6s5_pg_insert_select_returning_over_chunk_and_partition() -> TestResult {
       );
       assert_eq!(
         ddl_fence_get_cnt(&metric),
-        1,
-        "commit must read table_ddl_fence_key once"
+        0,
+        "commit must skip table_ddl_fence_key reads"
       );
       assert_eq!(
         metric.batch_get_req_cnt.get(),
-        17,
-        "ceil(1500/128) == 12 batches + initial fence/table-lock checks + 1 table_ddl_fence_key batch_get"
+        16,
+        "ceil(1500/128) == 12 batches + initial fence/table-lock checks"
       );
       let [ExecOutput::RowSet(batch)] = out.as_slice() else {
         return Err("returning row set expected".into());
@@ -300,16 +302,16 @@ fn r6s5_pg_insert_select_returning_over_chunk_and_partition() -> TestResult {
       metric.reset();
       exec_ok(&mut session, &ins_pt).await?;
       // 2 batch probe rounds + 1 initial schema-fence check for leaf partitions
-      // `pt_a`/`pt_b` + 1 R2L8_01 `batch_get` covering both leaf `table_ddl_fence_key`s.
+      // `pt_a`/`pt_b`, with zero `table_ddl_fence_key` reads.
       assert_eq!(
         ddl_fence_get_cnt(&metric),
-        2,
-        "commit must read table_ddl_fence_key once per written leaf partition"
+        0,
+        "commit must skip table_ddl_fence_key reads"
       );
       assert_eq!(
         metric.batch_get_req_cnt.get(),
-        4,
-        "256 rows across partitions = 2 probe rounds + 1 initial partition fence check + 1 table_ddl_fence_key batch_get"
+        3,
+        "256 rows across partitions = 2 probe rounds + 1 initial partition fence check"
       );
       assert_eq!(
         first_cell_text(&exec_ok(&mut session, "SELECT count(*) FROM pt").await?)?,

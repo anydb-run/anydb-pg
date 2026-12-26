@@ -3,7 +3,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{OidMap, SqlType, TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::try_auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -249,7 +249,7 @@ fn direct_flat_point_select_ycsb_types_defaults_and_contradiction() -> TestResul
     let (org, db, role) = engine
       .seed("bin_org", "bin_db", "bin_user", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity.clone();
+    let auth = try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity.clone();
     let mut spi = EmbedSqlSession::new(engine, auth);
     let abort = AbortSource::new().token();
     let budget = TimeoutBudget::empty();

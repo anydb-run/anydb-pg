@@ -5,7 +5,7 @@ use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::CatalogInvalidation;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, EmbedSqlSession, EngineCtx, TopologyRuntime, auth::auth_lookup,
+  AnyDbBuilder, AnyDbConfig, EmbedSqlSession, EngineCtx, TopologyRuntime, auth::try_auth_lookup,
   cdc_feed::BackgroundCdcFeed, run_topology_unpinned_with_boot_io,
 };
 use anydb_pg_proto::SqlSessionSpi;
@@ -149,11 +149,11 @@ fn if80_probe_10k_fixed_and_4k_text_bytea_zero_alloc_zero_copy() -> TestResult {
 
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_a, db_a, role_a).identity,
+      try_auth_lookup(org_a, db_a, role_a).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
     let mut sess_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_b, db_b, role_b).identity,
+      try_auth_lookup(org_b, db_b, role_b).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
 
     sql(try_exec(&mut sess_a, "CREATE EXTENSION if80_static_probe").await)?;
@@ -384,7 +384,12 @@ fn if80_builtin_scalars_zero_alloc_and_unaccent_overload() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut sess = EmbedSqlSession::new(engine, auth_lookup(org, db, role).identity);
+    let mut sess = EmbedSqlSession::new(
+      engine,
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
 
     sql(try_exec(&mut sess, "CREATE EXTENSION unaccent").await)?;
     sql(try_exec(&mut sess, "CREATE EXTENSION citext").await)?;
@@ -521,11 +526,15 @@ fn if80_dual_core_unload_reload_and_unpinned_io_cfg() -> TestResult {
 
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&core_a),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut sess_b = EmbedSqlSession::new(
       Rc::clone(&core_b),
-      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
+      try_auth_lookup(org.clone(), db.clone(), role.clone())
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     sql(try_exec(&mut sess_a, "CREATE EXTENSION if80_static_probe").await)?;

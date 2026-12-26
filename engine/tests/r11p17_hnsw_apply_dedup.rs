@@ -19,7 +19,7 @@ use std::{cmp::Ordering, collections::BTreeMap, error, rc::Rc};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_index::{HANDLE_TAG, KvHnsw, decode_vector};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_type::KeyspaceCodec;
@@ -79,7 +79,9 @@ async fn fixture(tag: &str) -> Result<Fx, TestError> {
     .map_err(|err| err.to_string())?;
   let org_id = OrgId::new(org.tenant_id);
   let db_id = database.db_id;
-  let auth = auth_lookup(org, database, role).identity;
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);
   let codec = support::resolve_keyspace(&cluster, &cfg).map_err(|err| err.to_string())?;
   Ok(Fx {

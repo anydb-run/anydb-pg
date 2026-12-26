@@ -1,26 +1,16 @@
 //! Incremental PostgreSQL binary and text `COPY` parsers.
 //!
-//! Both parsers keep a cursor across frames, so a row or line split over many
-//! chunks is scanned once instead of from byte zero on every arrival.
+//! Both parsers delegate wire framing and escape decoding to [`pg_copy_wire`]
+//! and retain consumed-byte cursors so records split across chunks are scanned
+//! once.
 
-use core::mem;
-
-use anydb_base::cold_pin;
+use pg_copy_wire::{BinaryReader, TextCopyDecoder, TextCopyOpt, TextRowBuf};
 
 use crate::{
   error::{Error, Result},
   source::REPL_INBOUND_SOURCE,
-  subscriber::decode::{InboundRelation, InboundRow, InboundSink, parse_text_copy_line},
+  subscriber::decode::{InboundRelation, InboundRow, InboundSink},
 };
-
-/// Fixed length of the binary `COPY` header before its extension.
-const PG_COPY_BINARY_HEADER_LEN: usize = 19;
-
-/// Signature of a binary `COPY` stream.
-const PG_COPY_SIGNATURE: [u8; 11] = *b"PGCOPY\n\xff\r\n\0";
-
-/// Critical flag mask of the binary `COPY` header; unknown critical bits abort.
-const COPY_CRITICAL_FLAG_MASK: u32 = 0xFFFF_0000;
 
 /// Maximum rows in one initial-`COPY` TiKV transaction.
 pub(crate) const COPY_TXN_ROW_MAX: u64 = 10_000;
@@ -38,7 +28,7 @@ impl CopyBatch {
   /// Starts one inbound transaction.
   #[inline(never)]
   pub(crate) async fn begin<S: InboundSink>(sink: &mut S) -> Result<Self> {
-    cold_pin(|| sink.begin(REPL_INBOUND_SOURCE)).await?;
+    sink.begin(REPL_INBOUND_SOURCE).await?;
     Ok(Self {
       row_cnt: 0,
       byte_cnt: 0,
@@ -51,8 +41,8 @@ impl CopyBatch {
     self.row_cnt = self.row_cnt.saturating_add(1);
     self.byte_cnt = self.byte_cnt.saturating_add(bytes);
     if self.row_cnt >= COPY_TXN_ROW_MAX || self.byte_cnt >= COPY_TXN_BYTE_MAX {
-      cold_pin(|| sink.commit(0)).await?;
-      cold_pin(|| sink.begin(REPL_INBOUND_SOURCE)).await?;
+      sink.commit(0).await?;
+      sink.begin(REPL_INBOUND_SOURCE).await?;
       self.row_cnt = 0;
       self.byte_cnt = 0;
     }
@@ -62,35 +52,22 @@ impl CopyBatch {
   /// Commits the final chunk.
   #[inline(never)]
   pub(crate) async fn finish<S: InboundSink>(self, sink: &mut S) -> Result<()> {
-    cold_pin(|| sink.commit(0)).await
+    sink.commit(0).await
   }
 }
 
-/// State of one partially received binary `COPY` row.
-struct PartialRow {
-  /// Offset of the two-byte column count that opened this row.
-  start: usize,
-  col: usize,
-  scan: usize,
-  value_li: Vec<Option<Vec<u8>>>,
-}
-
-/// Incremental binary `COPY` parser.
+/// Incremental binary `COPY` parser backed by [`BinaryReader`].
 pub(crate) struct BinaryCopyParser {
-  header_done: bool,
-  trailer_done: bool,
-  pos: usize,
-  partial: Option<PartialRow>,
+  reader: BinaryReader,
+  trailing_after_eof: bool,
 }
 
 impl BinaryCopyParser {
   /// Creates a parser at the start of the stream.
   pub(crate) const fn new() -> Self {
     Self {
-      header_done: false,
-      trailer_done: false,
-      pos: 0,
-      partial: None,
+      reader: BinaryReader::new(),
+      trailing_after_eof: false,
     }
   }
 
@@ -104,137 +81,73 @@ impl BinaryCopyParser {
     sink: &mut S,
     batch: &mut CopyBatch,
   ) -> Result<u64> {
-    if !self.header_done {
-      if buf.len() < PG_COPY_BINARY_HEADER_LEN {
-        return Ok(0);
-      }
-      if buf[..11] != PG_COPY_SIGNATURE {
-        return Err(Error::Protocol("invalid binary COPY header".into()));
-      }
-      let flags = u32::from_be_bytes([buf[11], buf[12], buf[13], buf[14]]);
-      if flags & COPY_CRITICAL_FLAG_MASK != 0 {
+    if self.reader.is_complete() {
+      if !buf.is_empty() {
+        self.trailing_after_eof = true;
         return Err(Error::Protocol(
-          "unsupported critical flags in binary COPY header".into(),
+          "unexpected bytes after binary COPY trailer".into(),
         ));
       }
-      let ext_len = u32::from_be_bytes([buf[15], buf[16], buf[17], buf[18]]) as usize;
-      let hdr_end = PG_COPY_BINARY_HEADER_LEN
-        .checked_add(ext_len)
-        .ok_or_else(|| Error::Protocol("binary COPY header extension overflow".into()))?;
-      if buf.len() < hdr_end {
-        return Ok(0);
-      }
-      self.pos = hdr_end;
-      self.header_done = true;
+      return Ok(0);
+    }
+    if !self.reader.header_done()
+      && self
+        .reader
+        .poll_header(buf)
+        .map_err(|err| Error::Protocol(err.to_string()))?
+        .is_none()
+    {
+      return Ok(0);
     }
     let mut applied = 0_u64;
-    while !self.trailer_done {
-      if self.partial.is_none() {
-        if self.pos + 2 > buf.len() {
-          break;
-        }
-        let ncol = i16::from_be_bytes([buf[self.pos], buf[self.pos + 1]]);
-        if ncol == -1 {
-          self.pos += 2;
-          self.trailer_done = true;
-          break;
-        }
-        if ncol < 0 || ncol as usize != expected_col_cnt {
-          return Err(Error::Protocol("binary COPY column count mismatch".into()));
-        }
-        self.partial = Some(PartialRow {
-          start: self.pos,
-          col: 0,
-          scan: self.pos + 2,
-          value_li: Vec::with_capacity(expected_col_cnt),
-        });
-      }
-      let Some(partial) = self.partial.as_mut() else {
-        break;
-      };
-      let mut complete = true;
-      while partial.col < expected_col_cnt {
-        if partial.scan + 4 > buf.len() {
-          complete = false;
-          break;
-        }
-        let len_at = partial.scan;
-        let len = i32::from_be_bytes([
-          buf[len_at],
-          buf[len_at + 1],
-          buf[len_at + 2],
-          buf[len_at + 3],
-        ]);
-        partial.scan += 4;
-        if len == -1 {
-          partial.value_li.push(None);
-          partial.col += 1;
-          continue;
-        }
-        if len < -1 {
-          return Err(Error::Protocol("negative binary COPY field length".into()));
-        }
-        let size = usize::try_from(len)
-          .map_err(|_| Error::Protocol("binary COPY field length overflow".into()))?;
-        let Some(end) = partial.scan.checked_add(size) else {
-          return Err(Error::Protocol("binary COPY field length overflow".into()));
-        };
-        if end > buf.len() {
-          // Rewind to the length prefix so the next chunk re-reads only it; the
-          // already decoded columns stay cached in `value_li`.
-          partial.scan = len_at;
-          complete = false;
-          break;
-        }
-        partial.value_li.push(Some(buf[partial.scan..end].to_vec()));
-        partial.scan = end;
-        partial.col += 1;
-      }
-      if !complete {
+    let mut col_li = Vec::with_capacity(expected_col_cnt);
+    while !self.reader.is_complete() {
+      let row_start = self.reader.consumed();
+      let got = self
+        .reader
+        .next_row_into(buf, expected_col_cnt, &mut col_li)
+        .map_err(|err| Error::Protocol(err.to_string()))?;
+      if !got {
         break;
       }
-      let Some(partial) = self.partial.take() else {
-        break;
-      };
-      self.pos = partial.scan;
+      let row_bytes = self.reader.consumed().saturating_sub(row_start);
       let row = InboundRow {
-        value_li: partial.value_li,
+        value_li: col_li.iter().map(|col| col.map(<[u8]>::to_vec)).collect(),
         binary_li: vec![true; expected_col_cnt],
       };
-      cold_pin(|| sink.insert(relation, &row)).await?;
+      sink.insert(relation, &row).await?;
       // Account the wire bytes of this row instead of a fixed estimate, so a
       // batch of very large binary values rotates at the real size bound.
-      let row_bytes = partial.scan.saturating_sub(partial.start);
-      cold_pin(|| batch.account(sink, row_bytes)).await?;
+      batch.account(sink, row_bytes).await?;
       applied += 1;
     }
-    if self.pos > 0 {
-      let pos = self.pos;
-      buf.drain(..pos);
-      if let Some(partial) = self.partial.as_mut() {
-        partial.scan -= pos;
-        partial.start -= pos;
-      }
-      self.pos = 0;
+    self.reader.drain_consumed(buf);
+    if self.reader.is_complete() && !buf.is_empty() {
+      self.trailing_after_eof = true;
+      return Err(Error::Protocol(
+        "unexpected bytes after binary COPY trailer".into(),
+      ));
     }
     Ok(applied)
   }
 
-  /// Whether the stream ended with an unterminated row or header.
+  /// Whether the stream ended with a valid header and `-1` trailer.
   pub(crate) const fn is_complete(&self) -> bool {
-    self.header_done && self.trailer_done && self.partial.is_none()
+    self.reader.is_complete() && !self.trailing_after_eof
   }
 }
 
-/// Incremental text `COPY` parser.
+/// Incremental text `COPY` parser backed by [`TextCopyDecoder`].
 pub(crate) struct TextCopyParser {
-  scan: usize,
+  decoder: TextCopyDecoder,
 }
 
 impl TextCopyParser {
   /// Creates a parser at the start of the stream.
-  pub(crate) const fn new() -> Self {
-    Self { scan: 0 }
+  pub(crate) fn new() -> Self {
+    Self {
+      decoder: TextCopyDecoder::new(TextCopyOpt::text()),
+    }
   }
 
   /// Drains every complete line from `buf`, applying each through `sink`.
@@ -247,33 +160,24 @@ impl TextCopyParser {
     sink: &mut S,
     batch: &mut CopyBatch,
   ) -> Result<u64> {
-    let mut start = 0_usize;
     let mut applied = 0_u64;
-    loop {
-      let Some(offset) = buf[self.scan..].iter().position(|byte| *byte == b'\n') else {
-        self.scan = buf.len();
+    let mut row_buf = TextRowBuf::new();
+    while !self.decoder.ended() {
+      let before = self.decoder.consumed();
+      let got = self
+        .decoder
+        .next_record_buf_into(buf, &mut row_buf)
+        .map_err(|err| Error::Protocol(err.to_string()))?;
+      if !got {
         break;
-      };
-      let end = self.scan + offset;
-      let mut line = &buf[start..end];
-      if line.last() == Some(&b'\r') {
-        line = &line[..line.len() - 1];
       }
-      let line_len = end - start;
-      start = end + 1;
-      self.scan = start;
-      if line == b"\\." {
-        continue;
-      }
-      let row = parse_text_copy_line(line, expected_col_cnt)?;
-      cold_pin(|| sink.insert(relation, &row)).await?;
-      cold_pin(|| batch.account(sink, line_len)).await?;
+      let line_len = self.decoder.consumed().saturating_sub(before);
+      let row = build_text_row(&row_buf, expected_col_cnt)?;
+      sink.insert(relation, &row).await?;
+      batch.account(sink, line_len).await?;
       applied += 1;
     }
-    if start > 0 {
-      buf.drain(..start);
-      self.scan -= start;
-    }
+    self.decoder.drain_consumed(buf);
     Ok(applied)
   }
 
@@ -287,21 +191,41 @@ impl TextCopyParser {
     sink: &mut S,
     batch: &mut CopyBatch,
   ) -> Result<u64> {
-    if buf.is_empty() {
+    if buf.is_empty() || self.decoder.ended() {
+      buf.clear();
       return Ok(0);
     }
-    let raw = mem::take(buf);
-    self.scan = 0;
-    let mut line = raw.as_slice();
-    if line.last() == Some(&b'\r') {
-      line = &line[..line.len() - 1];
+    let mut applied = 0_u64;
+    let mut row_buf = TextRowBuf::new();
+    while !self.decoder.ended() {
+      let before = self.decoder.consumed();
+      let got = self
+        .decoder
+        .next_record_final_buf_into(buf, &mut row_buf)
+        .map_err(|err| Error::Protocol(err.to_string()))?;
+      if !got {
+        break;
+      }
+      let line_len = self.decoder.consumed().saturating_sub(before);
+      let row = build_text_row(&row_buf, expected_col_cnt)?;
+      sink.insert(relation, &row).await?;
+      batch.account(sink, line_len).await?;
+      applied += 1;
     }
-    if line == b"\\." {
-      return Ok(0);
-    }
-    let row = parse_text_copy_line(line, expected_col_cnt)?;
-    cold_pin(|| sink.insert(relation, &row)).await?;
-    cold_pin(|| batch.account(sink, line.len())).await?;
-    Ok(1)
+    self.decoder.drain_consumed(buf);
+    Ok(applied)
   }
+}
+
+fn build_text_row(row_buf: &TextRowBuf, expected_col_cnt: usize) -> Result<InboundRow> {
+  if row_buf.len() != expected_col_cnt {
+    return Err(Error::Protocol("text COPY field count mismatch".into()));
+  }
+  Ok(InboundRow {
+    value_li: row_buf
+      .iter()
+      .map(|field| field.map(<[u8]>::to_vec))
+      .collect(),
+    binary_li: vec![false; expected_col_cnt],
+  })
 }

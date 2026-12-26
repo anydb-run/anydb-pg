@@ -18,6 +18,7 @@ use anydb_sql_dialect::PgDialect;
 use hio::{Either, JoinHandle, select};
 use hio_exec::sleep;
 use hio_sync::{AbortSource, AbortToken, Notify};
+use pg_copy_wire::{BinaryReader, BinaryWriter, PG_COPY_HEADER_LEN};
 use record_boundary::Scanner;
 
 use super::{
@@ -53,13 +54,10 @@ pub(crate) struct CopyInDecoder {
   tail_scan: Option<Scanner>,
   /// Offset of the next byte to feed, relative to the current tail buffer.
   tail_pos: usize,
-  /// Raw binary buffer; consumed bytes before `bin_head` are compacted away.
+  /// Raw binary buffer; consumed bytes before `bin_reader.consumed()` are compacted away.
   bin_buf: Vec<u8>,
-  /// Start of unparsed binary bytes in `bin_buf`.
-  bin_head: usize,
-  binary_header_done: bool,
-  /// Whether the binary `-1` trailer already ended the stream.
-  binary_trailer_done: bool,
+  /// Incremental binary wire-format reader tracking header, cursor, and `-1` trailer.
+  bin_reader: BinaryReader,
   /// Decoded rows waiting for the current batch budget.
   row_li: Vec<DataRow>,
   /// Estimated heap bytes retained by `row_li`.

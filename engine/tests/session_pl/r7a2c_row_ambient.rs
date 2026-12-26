@@ -10,7 +10,7 @@ use std::{
 use anydb_base::{TimeoutBudget, TimeoutCeiling, TimeoutKind};
 use anydb_exec::SyncCheckpoint;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_plugin_core::{PluginSet, plugin_err};
 use anydb_spi_plugin::{
@@ -146,7 +146,12 @@ fn row_expressions_observe_cancel_and_statement_timeout() -> TestResult {
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let source = AbortSource::new();
     let token = source.token();
     let budget = TimeoutBudget::empty();
@@ -309,7 +314,12 @@ fn suspended_portal_leaves_no_ambient_into_insert_default_and_trigger() -> TestR
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let portal_source = AbortSource::new();
     let portal_token = portal_source.token();
     let setup_source = AbortSource::new();
@@ -381,7 +391,9 @@ fn interleaved_sessions_keep_their_own_ambient_checkpoint() -> TestResult {
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session_a = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut session_b = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let setup_source = AbortSource::new();
@@ -441,7 +453,12 @@ fn resumed_portal_publishes_its_new_statement_budget() -> TestResult {
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let setup_source = AbortSource::new();
     setup_ambient_tables(&engine, &mut session, &setup_source.token()).await?;
     let budget = TimeoutBudget::empty();
@@ -472,7 +489,7 @@ fn row_expr_like_and_ilike_handle_utf8_empty_null_and_trailing_escape() -> TestR
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(org, db, role).expect("auth lookup requires non-zero tenant and role ids").identity);
     let budget = TimeoutBudget::empty();
     let token = AbortSource::new().token();
     run_sql(

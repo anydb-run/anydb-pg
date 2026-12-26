@@ -4,7 +4,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{OrgId, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_tenant::CapMask;
 use hio::MockRuntime;
@@ -31,7 +31,7 @@ fn cdc_metadata_changes_invalidate_peer_plans_for_rls_trigger_view_and_revoke() 
     let (org, db, admin_role) = node_a
       .seed("r10p9_rls", "r10p9_db", "admin", TimeoutCeiling::default())
       .await?;
-    let admin_auth = auth_lookup(org.clone(), db.clone(), admin_role).identity;
+    let admin_auth = try_auth_lookup(org.clone(), db.clone(), admin_role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut admin_a = EmbedSqlSession::new(Rc::clone(&node_a), admin_auth.clone());
 
     let reader_role = node_a
@@ -44,7 +44,7 @@ fn cdc_metadata_changes_invalidate_peer_plans_for_rls_trigger_view_and_revoke() 
         None,
       ))
       .await?;
-    let reader_auth = auth_lookup(org.clone(), db.clone(), reader_role.clone()).identity;
+    let reader_auth = try_auth_lookup(org.clone(), db.clone(), reader_role.clone()).expect("auth lookup requires non-zero tenant and role ids").identity;
 
     exec(
       &mut admin_a,
@@ -156,7 +156,9 @@ fn revoke_role_cdc_invalidates_cached_plan_on_peer() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let admin_auth = auth_lookup(org.clone(), db.clone(), admin_role).identity;
+    let admin_auth = try_auth_lookup(org.clone(), db.clone(), admin_role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut admin_a = EmbedSqlSession::new(Rc::clone(&node_a), admin_auth);
 
     exec(&mut admin_a, "CREATE ROLE reader_group NOLOGIN;").await?;
@@ -170,7 +172,9 @@ fn revoke_role_cdc_invalidates_cached_plan_on_peer() -> TestResult {
         None,
       ))
       .await?;
-    let bob_auth = auth_lookup(org.clone(), db.clone(), bob_role).identity;
+    let bob_auth = try_auth_lookup(org.clone(), db.clone(), bob_role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     exec(
       &mut admin_a,
       "CREATE TABLE secret (id int8 PRIMARY KEY, v text);
@@ -216,7 +220,9 @@ fn search_path_shadow_table_invalidates_cached_select_and_prepare() -> TestResul
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&node), auth);
 
     exec(
@@ -265,7 +271,9 @@ fn search_path_shadow_temp_table_invalidates_cached_select() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&node), auth);
     session.set_backend_pid(4242);
 
@@ -310,7 +318,9 @@ fn peer_new_shadow_table_invalidates_cached_select() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
     exec(
       &mut session_a,

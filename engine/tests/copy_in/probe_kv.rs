@@ -8,7 +8,7 @@ use core::{
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::hnsw_intent_db_prefix;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
@@ -335,7 +335,9 @@ pub(crate) async fn new_probe_fixture(
   let db_id = database.db_id;
   *metric.intent_prefix.borrow_mut() = hnsw_intent_db_prefix(org_id.get(), db_id.get());
   metric.fail_cleanup.set(fail_cleanup);
-  let auth = auth_lookup(org, database, role).identity;
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity;
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);
   Ok(ProbeFixture {
     engine,

@@ -96,7 +96,7 @@ pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static>(
   };
   let plugin_reg = build_plugin_reg_for_query(
     engine,
-    org_id,
+    auth.tenant_id,
     DatabaseId::new(auth.db_id.get()),
     udf_eval,
     guc,
@@ -142,7 +142,7 @@ pub(super) fn build_sys_host_with_pl<B: KvStore + Clone + 'static>(
   });
   let plugin_reg = build_plugin_reg_for_query(
     ctx.engine,
-    org_id,
+    ctx.auth.tenant_id,
     DatabaseId::new(ctx.auth.db_id.get()),
     UdfHook::Strong(&udf_eval),
     ctx.guc,

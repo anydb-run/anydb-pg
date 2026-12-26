@@ -5,7 +5,7 @@ use std::{error, future::Future, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_rel_sys::{OUTBOX_SCHEMA, OutboxEntry, OutboxEnvelope};
 use anydb_spi_rel::{RelScan, RelTxn, RowBatch, RowRange, ShardKey, decode_static_row_with};
 use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TenantId};
@@ -47,7 +47,10 @@ async fn open_session_with_kv(
       TimeoutCeiling::default(),
     )
     .await?;
-  let auth = auth_lookup(org, db, role).identity.clone();
+  let auth = try_auth_lookup(org, db, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   let origin = TenantId::new(auth.tenant_id.get()).expect("org tenant id");
   Ok((
     EmbedSqlSession::new(Rc::clone(&engine), auth),
@@ -81,7 +84,7 @@ async fn scan_outbox(
     let mut scratch = RowScratch::new();
     for raw in batch.iter() {
       let entry: OutboxEntry = decode_static_row_with(raw.val, &mut scratch)?;
-      let env: OutboxEnvelope = icode::decode(&entry.payload)?;
+      let env = entry.decode_envelope()?;
       out.push((raw.handle.to_vec(), entry, env));
     }
   }

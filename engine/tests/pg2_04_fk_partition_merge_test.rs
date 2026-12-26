@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::try_auth_lookup,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::MockRuntime;
@@ -40,7 +40,12 @@ async fn setup_probe() -> Result<
   let (org, db, role) = handle
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let session = EmbedSqlSession::new(handle, auth_lookup(org, db, role).identity);
+  let session = EmbedSqlSession::new(
+    handle,
+    try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
+  );
   Ok((instance, session, metric))
 }
 

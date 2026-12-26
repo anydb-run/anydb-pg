@@ -14,7 +14,7 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, ObjHeader, TableExtList, obj_key};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::CreateTableSpec,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup, engine::CreateTableSpec,
 };
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
@@ -87,7 +87,9 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let owner = role.role_id;
-    let identity = auth_lookup(org.clone(), db.clone(), role).identity;
+    let identity = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity.clone());
 
     exec_all(

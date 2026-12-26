@@ -8,12 +8,12 @@ use anydb_base::{
 };
 use anydb_catalog::{
   CatalogNameKind, ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, NodeLease,
-  ReplicaIdentity, SchemaFence, TableExtList, TableMeta, meta_name_key, node_lease_key,
+  ReplicaIdentity, SchemaFence, TableExtList, TableKey, TableMeta, meta_name_key, node_lease_key,
   schema_ver_key,
 };
 use anydb_cdc::InvalidationKey;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, PgRoleRecord, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, PgRoleRecord, RuntimeInvalidation, auth::try_auth_lookup,
   engine::seed_id,
 };
 use anydb_spi_kv::{KvStore, KvTxn, LockMode, LockWaitPolicy};
@@ -33,7 +33,9 @@ fn session_identity(
   db: &anydb_catalog::DatabaseMeta,
   role: &PgRoleRecord,
 ) -> SessionIdentity {
-  auth_lookup(org.clone(), db.clone(), role.clone()).identity
+  try_auth_lookup(org.clone(), db.clone(), role.clone())
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
 }
 
 fn table_meta(org_id: OrgId, db_id: DatabaseId, table_id: u64, phys: i64, name: &str) -> TableMeta {
@@ -201,14 +203,23 @@ fn ensure_database_evicts_old_generation_seen_by_a_sibling_core() -> TestResult 
         .is_some(),
       "the sibling core must have loaded the first generation"
     );
-    // A sibling DDL fills that core's L1 descriptor cache with the old
-    // generation, which the recreation below must not inherit.
+    // A sibling DDL registers the old-generation descriptor in node B's
+    // directory and tracks its L1 fence epoch, which recreation must evict.
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
     exec_all(&mut sess_b, "CREATE TABLE sibling(id bigint PRIMARY KEY)").await?;
-    assert!(
-      !node_b.probe().kv.cache().is_empty(),
-      "the sibling DDL must populate the L1 table cache"
-    );
+    let sibling_key = {
+      let dir = node_b.probe().dir.borrow();
+      let sib = dir
+        .table(org_id, db_id, "sibling")
+        .ok_or("the sibling DDL must register the table in the sibling directory")?;
+      TableKey::new(org_id, db_id, sib.meta.schema_id, sib.meta.table_id)
+    };
+    let sibling_ep = node_b
+      .probe()
+      .kv
+      .cache()
+      .fence()
+      .observed_epoch(sibling_key);
 
     // Drop and recreate only in storage (through node A), while node B keeps
     // its stale first-generation view until its own ensure call.
@@ -235,8 +246,24 @@ fn ensure_database_evicts_old_generation_seen_by_a_sibling_core() -> TestResult 
       .map_err(|err| err.to_string())?;
     assert_eq!(restored.db_id, recreated.db_id);
     assert!(
-      node_b.probe().kv.cache().is_empty(),
-      "recreating the database must evict cached descriptors of the old generation"
+      node_b.probe().kv.cache().is_empty()
+        && node_b
+          .probe()
+          .kv
+          .cache()
+          .fence()
+          .observed_epoch(sibling_key)
+          > sibling_ep,
+      "recreating the database must advance the L1 fence and leave the L1 cache empty"
+    );
+    assert!(
+      node_b
+        .probe()
+        .dir
+        .borrow()
+        .table(org_id, db_id, "sibling")
+        .is_none(),
+      "recreating the database must evict old-generation descriptors on the sibling core"
     );
     assert!(
       node_b

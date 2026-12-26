@@ -73,7 +73,7 @@ anydb_ddl.workspace = true
 anydb_exec.workspace = true
 anydb_expr.workspace = true
 anydb_fts.workspace = true
-anydb_fts_core.workspace = true
+fts_kernel.workspace = true
 anydb_gen.workspace = true
 anydb_index.workspace = true
 anydb_net.workspace = true
@@ -111,6 +111,7 @@ hio = { workspace = true, default-features = false, features = [
   "mesh"
 ] }
 pg_bytea.workspace = true
+pg_copy_wire.workspace = true
 ordkey.workspace = true
 wsieve.workspace = true
 byte_wild.workspace = true

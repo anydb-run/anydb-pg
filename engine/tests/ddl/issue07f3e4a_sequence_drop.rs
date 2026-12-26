@@ -8,7 +8,7 @@ use anydb_catalog::{
   meta_object_key, parse_autoid_key, table_scoped_name,
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_spi_kv::{KeyRange, KvStore};
 use hio::MockRuntime;
 use pl_sql::exec_all;
@@ -85,7 +85,9 @@ fn drop_table_purges_column_and_owned_sequence_row() -> TestResult {
       .map_err(|e| e.to_string())?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(
       &mut sess,
@@ -140,7 +142,9 @@ fn drop_column_purges_the_owned_column_row() -> TestResult {
       .map_err(|e| e.to_string())?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(
       &mut sess,
@@ -183,7 +187,9 @@ fn drop_sequence_cascade_purges_the_independent_row() -> TestResult {
       .map_err(|e| e.to_string())?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     exec_all(
       &mut sess,
@@ -233,7 +239,7 @@ fn drop_table_atomically_removes_policies_triggers_acl_and_sequences() -> TestRe
       .map_err(|e| e.to_string())?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db.clone(), role).identity,
+      try_auth_lookup(org.clone(), db.clone(), role).expect("auth lookup requires non-zero tenant and role ids").identity,
     );
     exec_all(
       &mut sess,

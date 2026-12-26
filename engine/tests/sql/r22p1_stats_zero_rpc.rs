@@ -9,7 +9,7 @@ use anydb_cdc::InvalidationKey;
 use anydb_exec::{TABLE_STAT_COL, stats_key};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::try_auth_lookup,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plan::stats::{AnalyzeColumnResp, AnalyzeResp, encode_sample};
@@ -39,7 +39,9 @@ fn warm_stats_and_invalidation_zero_rpc_under_live_lease() -> TestResult {
     let db_id = database.db_id;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org, database, role).identity,
+      try_auth_lookup(org, database, role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let abort = AbortSource::new();
     session

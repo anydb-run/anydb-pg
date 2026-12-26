@@ -427,6 +427,14 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
         Ok(None) => break,
         Ok(Some(batch)) => {
           batch_cnt = batch_cnt.saturating_add(1);
+          if self
+            .cdc
+            .replay_failed_tenant_cdc(&self.engine)
+            .await
+            .is_err()
+          {
+            return Err(self.recover_cdc(anydb_cdc::Error::Aborted));
+          }
           // The feed delivered committed rows again, so the reconnect gap is
           // re-confirmed before the next status query observes it.
           self.engine.end_cdc_gap();
@@ -439,7 +447,10 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
             sent = sent.saturating_add(self.publish_key(key, commit_ts));
           }
           let _ = self.engine.apply_user_change_li(&batch.change_li);
-          cdc::apply_node_lease_change_li(&self.engine, &batch.change_li);
+          if cdc::apply_node_lease_change_li(&self.engine, &mut self.cdc, &batch.change_li).is_err()
+          {
+            return Err(self.recover_cdc(anydb_cdc::Error::Aborted));
+          }
           self.engine.report_applied_control_ts();
           // Injected simulator feeds report an empty batch when idle, so an
           // empty result ends this tick without waiting for the heartbeat.
@@ -456,8 +467,11 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
     if batch_cnt >= CDC_TICK_BATCH_CAP && !self.org_revocation_blocked() {
       self.cdc.ready_wake().notify_one();
     }
-    if !self.engine.cdc_gap_open() {
-      let _ = self.engine.tenant_plane().apply_cdc(&[]).await;
+    if !self.engine.cdc_gap_open()
+      && let Err(err) = self.engine.tenant_plane().apply_cdc(&[]).await
+    {
+      log::warn!("anydb: tenant CDC heartbeat sync failed: {err}");
+      return Err(self.recover_cdc(anydb_cdc::Error::Aborted));
     }
     let pumped = self.pump_watch();
     sent = sent.saturating_add(pumped);
@@ -470,6 +484,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
     self.drain_worker_req();
     let keyspace_id = self.engine.store.keyspace.id().get();
     let now_ms = unix_now_ms();
+    self.engine.safe_point().sync_expired(Instant::now());
     self
       .engine
       .heartbeat_node_lease(now_ms, TimeoutBudget::empty())

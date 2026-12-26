@@ -560,15 +560,11 @@ pub(super) fn remap_index_for_child(
     .collect();
   // Binary expression payloads address columns by parent slot, so a child
   // descriptor needs the slots rewritten to its own column layout.
-  if let Some(raw) = &index.expr_raw
-    && let Some(remapped) = remap_expr_raw(parent, child, raw)
-  {
-    out.expr_raw = Some(remapped);
+  if let Some(raw) = &index.expr_raw {
+    out.expr_raw = Some(remap_expr_raw(parent, child, raw)?);
   }
-  if let Some(raw) = &index.pred_raw
-    && let Some(remapped) = remap_expr_raw(parent, child, raw)
-  {
-    out.pred_raw = Some(remapped);
+  if let Some(raw) = &index.pred_raw {
+    out.pred_raw = Some(remap_expr_raw(parent, child, raw)?);
   }
   // A child copy never owns the Tier-2 registry entry; the parent descriptor
   // is the single registrable definition.

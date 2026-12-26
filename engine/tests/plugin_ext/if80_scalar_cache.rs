@@ -6,7 +6,7 @@ use std::{cell::Cell, error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup, own_output,
+  AnyDbBuilder, AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::try_auth_lookup, own_output,
 };
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use anydb_spi_plugin::{
@@ -201,11 +201,15 @@ fn if80_ten_thousand_scalar_calls_and_scope_drop_reinstall_invalidation() -> Tes
 
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_a, db_a, role_a).identity,
+      try_auth_lookup(org_a, db_a, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut sess_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org_b, db_b, role_b).identity,
+      try_auth_lookup(org_b, db_b, role_b)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     sql(try_exec(&mut sess_a, "CREATE EXTENSION if80_probe").await)?;

@@ -4,7 +4,7 @@ use std::{error, future::Future, rc::Rc};
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::try_auth_lookup};
 use hio::MockRuntime;
 use simple::{exec, try_exec};
 use stack::on_test_stack;
@@ -57,7 +57,10 @@ fn trigger_ddl_validation_and_view_rules() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, db, role).identity.clone();
+    let auth = try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     exec(
@@ -226,7 +229,10 @@ fn trigger_ddl_roundtrip_enable_rename_and_catalog_reload() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+    let auth = try_auth_lookup(org.clone(), db.clone(), role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
 
     exec(&mut sess_a, "CREATE TABLE parent_tbl (id int8 PRIMARY KEY)").await?;

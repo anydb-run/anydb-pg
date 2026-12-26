@@ -5,7 +5,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_base::{ColId, DatabaseId, IndexId, OrgId, TableId};
 use anydb_catalog::{ConstraintKind, IndexMeta};
-use anydb_index::{EXPR_MAGIC, compile_expr, deparse_expr};
+use anydb_index::{compile_expr, deparse_expr, is_binary_expr};
 use anydb_pg_parser::{
   AstArena, ConflictAction as AstConflictAction, ConflictTarget, Expr, Node, OnConflict, SetExpr,
   Stmt, parse,
@@ -535,7 +535,7 @@ fn decode_binary_expr_sql(
   index: &IndexMeta,
   raw: &[u8],
 ) -> Result<Option<String>> {
-  if !raw.starts_with(&EXPR_MAGIC.to_le_bytes()) {
+  if !is_binary_expr(raw) {
     return Ok(None);
   }
   let slot_col_li = table

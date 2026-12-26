@@ -21,6 +21,7 @@ use anydb_pg_sysview::{
 #[cfg(feature = "pg_trgm")]
 use anydb_plugin::PgTrgmPlugin;
 use anydb_plugin_core::{PluginAbort, PluginRegistry};
+use anydb_rel_sys::{CronDbCmdPayload, CronWireAction, CronWorkerFnPayload};
 use anydb_spi_kv::KvStore;
 use anydb_spi_plugin::{
   PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginResult, PluginScope,
@@ -303,30 +304,24 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
 
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> anydb_exec::Result<OwnedDatum> {
     if name.eq_ignore_ascii_case("anydb_cron_cmd") || name.eq_ignore_ascii_case("anydb_cron_db") {
-      #[derive(icode::Decode)]
-      enum CronWireAction {
-        DbCmd { db_name: String, cmd: String },
-        WorkerFn { target: String, payload: Vec<u8> },
-      }
       let raw = match arg_li.first() {
         Some(OwnedDatum::Bytea(b)) => b.as_slice(),
         Some(OwnedDatum::Null) | None => return Ok(OwnedDatum::Null),
         _ => return Err(ExecError::Invalid("invalid cron action argument")),
       };
-      let decoded: CronWireAction =
-        icode::decode(raw).map_err(|_| ExecError::Invalid("corrupt cron action payload"))?;
+      let decoded = CronWireAction::decode(raw)
+        .map_err(|_| ExecError::Invalid("corrupt cron action payload"))?;
       let text = if name.eq_ignore_ascii_case("anydb_cron_cmd") {
         match decoded {
-          CronWireAction::DbCmd { cmd, .. } => cmd,
-          CronWireAction::WorkerFn { target, payload } => {
-            let _ = payload;
+          CronWireAction::DbCmd(CronDbCmdPayload { cmd, .. }) => cmd,
+          CronWireAction::WorkerFn(CronWorkerFnPayload { target, .. }) => {
             format!("worker:///{target}")
           }
         }
       } else {
         match decoded {
-          CronWireAction::DbCmd { db_name, .. } => db_name,
-          CronWireAction::WorkerFn { .. } => String::new(),
+          CronWireAction::DbCmd(CronDbCmdPayload { db_name, .. }) => db_name,
+          CronWireAction::WorkerFn(_) => String::new(),
         }
       };
       return Ok(OwnedDatum::Text(text.into()));

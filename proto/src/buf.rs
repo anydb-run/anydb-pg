@@ -121,11 +121,6 @@ impl<'a> Reader<'a> {
     Ok(i64::from_be_bytes(self.array()?))
   }
 
-  #[inline]
-  pub(crate) fn u64(&mut self) -> Result<u64> {
-    Ok(u64::from_be_bytes(self.array()?))
-  }
-
   /// Reads a NUL terminated byte string without its terminator.
   pub(crate) fn cstr_raw(&mut self) -> Result<&'a [u8]> {
     let rest = &self.buf[self.pos..];
@@ -340,16 +335,6 @@ pub(crate) mod write {
 
   #[inline]
   pub(crate) fn u32<W: WireBuf + ?Sized>(out: &mut W, value: u32) {
-    out.extend_from_slice(&value.to_be_bytes());
-  }
-
-  #[inline]
-  pub(crate) fn i64<W: WireBuf + ?Sized>(out: &mut W, value: i64) {
-    out.extend_from_slice(&value.to_be_bytes());
-  }
-
-  #[inline]
-  pub(crate) fn u64<W: WireBuf + ?Sized>(out: &mut W, value: u64) {
     out.extend_from_slice(&value.to_be_bytes());
   }
 

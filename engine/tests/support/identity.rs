@@ -3,7 +3,7 @@ use std::rc::Rc;
 use anydb_base::{DatabaseId, OrgId, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, EngineCtx, PgRoleRecord, auth::auth_lookup,
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, EngineCtx, PgRoleRecord, auth::try_auth_lookup,
 };
 use anydb_spi_tenant::CapMask;
 use anydb_tenant::TenantMeta;
@@ -22,7 +22,9 @@ pub(super) struct Fixture {
 pub(super) fn session(f: &Fixture, role: &PgRoleRecord) -> EmbedSqlSession<ScopedMemKvStore> {
   EmbedSqlSession::new(
     Rc::clone(&f.engine),
-    auth_lookup(f.org.clone(), f.database.clone(), role.clone()).identity,
+    try_auth_lookup(f.org.clone(), f.database.clone(), role.clone())
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
   )
 }
 

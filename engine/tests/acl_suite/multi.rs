@@ -19,8 +19,8 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn encode_legacy_table_acl_v1(table_id: u64, role_id: u64, bits: u16) -> Vec<u8> {
   let mut payload = Vec::with_capacity(26);
-  payload.push(1_u8); // PAYLOAD_VER
-  payload.push(4_u8); // EXT_TAG_TABLE_ACL (legacy v1)
+  payload.push(1_u8); // legacy v1 header
+  payload.push(4_u8); // legacy v1 table acl tag
   payload.extend_from_slice(&table_id.to_be_bytes());
   payload.extend_from_slice(&1_u32.to_be_bytes());
   payload.extend_from_slice(&role_id.to_be_bytes());
@@ -184,7 +184,7 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
       .await
       .expect_err("legacy v1 table ACL payload must be rejected");
     assert!(
-      err.to_string().contains("invalid extension payload tag"),
+      err.to_string().contains("corrupt extension payload"),
       "unexpected legacy ACL decode error: {err:?}"
     );
     Ok::<(), Box<dyn error::Error>>(())

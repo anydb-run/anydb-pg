@@ -10,7 +10,7 @@ use anydb_catalog::{
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup, engine::DEFAULT_SCHEMA_ID,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{
@@ -324,6 +324,40 @@ fn open_probe_store(cfg: &AnyDbConfig) -> Result<LoadProbeStore, Box<dyn Error>>
   Ok(LoadProbeStore::new(cluster.scoped_by_name(&cfg.keyspace)?))
 }
 
+#[derive(Debug, Default, icode::Encode, icode::Decode)]
+struct PolicyMetaWire(
+  u64,
+  String,
+  Option<String>,
+  Option<String>,
+  bool,
+  bool,
+  u8,
+  #[icode(default)] Vec<String>,
+);
+
+#[derive(Debug, icode::Encode, icode::Decode)]
+enum RlsExprNodeWire {
+  True,
+  False,
+  Pred(String, bool),
+  And(Vec<u32>),
+  Or(Vec<u32>),
+  Not(u32),
+}
+
+#[derive(Debug, Default, icode::Encode, icode::Decode)]
+struct RlsPolicyWire(
+  u64,
+  u64,
+  u8,
+  bool,
+  Vec<u64>,
+  Option<Vec<RlsExprNodeWire>>,
+  Option<Vec<RlsExprNodeWire>>,
+  #[icode(default)] bool,
+);
+
 fn patch_policy_payload(
   tpl: &[u8],
   tpl_tid: u64,
@@ -332,32 +366,19 @@ fn patch_policy_payload(
   new_oid: u64,
   new_name: &str,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-  if tpl.len() < 36 || new_name.len() != 7 {
-    return Err("unexpected template policy payload".into());
+  if new_name.len() != 7 {
+    return Err("unexpected template policy name".into());
   }
-  let mut out = tpl.to_vec();
-  if out[1..9] != tpl_tid.to_be_bytes() || &out[13..20] != b"p_00000" {
+  let (mut pm, mut rls): (PolicyMetaWire, RlsPolicyWire) =
+    icode::decode(tpl).map_err(|err| format!("corrupt template policy payload: {err}"))?;
+  if pm.0 != tpl_tid || pm.1 != "p_00000" || rls.0 != tpl_oid || rls.1 != tpl_tid {
     return Err("template policy header mismatch".into());
   }
-  out[1..9].copy_from_slice(&new_tid.to_be_bytes());
-  out[13..20].copy_from_slice(new_name.as_bytes());
-  let tail_off = out.len() - 17;
-  // Trailing RlsPolicy stores (id, table_id) right after the role list; without
-  // expressions those two fields sit 17 bytes before the final `is_leakproof`.
-  let mut patched_rls = false;
-  for pos in 20..=tail_off {
-    if out[pos..pos + 8] == tpl_oid.to_be_bytes() && out[pos + 8..pos + 16] == tpl_tid.to_be_bytes()
-    {
-      out[pos..pos + 8].copy_from_slice(&new_oid.to_be_bytes());
-      out[pos + 8..pos + 16].copy_from_slice(&new_tid.to_be_bytes());
-      patched_rls = true;
-      break;
-    }
-  }
-  if !patched_rls {
-    return Err("failed to locate RlsPolicy (id, table_id) in template payload".into());
-  }
-  Ok(out)
+  pm.0 = new_tid;
+  pm.1 = new_name.to_owned();
+  rls.0 = new_oid;
+  rls.1 = new_tid;
+  Ok(icode::encode(&(pm, rls)))
 }
 
 #[test]
@@ -372,7 +393,7 @@ fn pg3_07_cold_load_2000_tables_4000_policies_and_concurrent_scans() -> TestResu
       .await?;
     let org = OrgId::new(org_meta.tenant_id);
     let db = db_meta.db_id;
-    let auth = auth_lookup(org_meta, db_meta, role).identity;
+    let auth = try_auth_lookup(org_meta, db_meta, role).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     exec_sql(
       &mut sess,
@@ -520,7 +541,9 @@ fn pg3_07_incremental_schema_and_table_point_load_avoid_empty_rollback() -> Test
       .await?;
     let org = OrgId::new(org_meta.tenant_id);
     let db = db_meta.db_id;
-    let auth = auth_lookup(org_meta, db_meta, role).identity;
+    let auth = try_auth_lookup(org_meta, db_meta, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_sql(
       &mut sess,

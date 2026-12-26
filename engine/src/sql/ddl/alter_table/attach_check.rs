@@ -1,7 +1,9 @@
 //! Partition attach validation, rekey and index backfill helpers.
 
 use anydb_base::DatabaseId;
+use anydb_cdc::SafePointRegistration;
 use anydb_ddl::SafePointReq;
+use anydb_spi_type::KeyspaceSlot;
 
 use super::*;
 use crate::engine::OrgId;
@@ -383,6 +385,9 @@ pub(super) async fn backfill_attached_child_index_li<B: KvStore + Clone + 'stati
     missing_idx_li,
     budget,
   } = req;
+  if missing_idx_li.is_empty() {
+    return Ok(());
+  }
   let executor = engine
     .ddl_executor()
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
@@ -397,153 +402,188 @@ pub(super) async fn backfill_attached_child_index_li<B: KvStore + Clone + 'stati
     .iter()
     .any(|idx| matches!(idx.kind, IndexKind::Gin { .. }));
   let gin_alloc = gin_has_any.then(|| GinDocAllocator::new(engine.catalog.auto_id.as_ref()));
+  let guard_ts = engine.store.tso.tso().await.map_err(store_diag)?;
   let gin_now_ms = if gin_has_any {
-    tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?)
+    tso_physical_ms(guard_ts)
   } else {
     0
   };
-  for mut child_idx in missing_idx_li {
-    let meta_snapshot = child_embed.meta.clone();
-    // GIN and HNSW families are shared by physical prefix on the parent, so a
-    // child index descriptor must carry the parent index id that owns those
-    // rows instead of the freshly allocated child-only id.
-    if matches!(
-      child_idx.kind,
-      IndexKind::Gin { .. } | IndexKind::Hnsw { .. }
-    ) {
-      let Some(parent_idx) = parent_meta.index_li.iter().find(|parent_idx| {
-        index_signature_matches(parent_meta, &meta_snapshot, parent_idx, &child_idx)
-      }) else {
-        return Err(pg_error(
-          SQLSTATE_INTERNAL_ERROR,
-          format!(
-            "attached child index \"{}\" has no matching parent index",
-            child_idx.name.as_str()
-          ),
-        ));
-      };
-      child_idx.index_id = parent_idx.index_id;
-    }
-    let child_index_id = child_idx.index_id;
-    let report = match &child_idx.kind {
-      IndexKind::Gin { raw } => {
-        let (registrable, tokenizer) = match catalog_store::decode_gin_kind_raw(raw)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        {
-          catalog_store::GinKindDecoded::Registered(tokenizer) => (true, Some(tokenizer)),
-          catalog_store::GinKindDecoded::NonRegistrable => (false, None),
+  let guard_reg = SafePointRegistration::new(
+    &engine.store.keyspace,
+    KeyspaceSlot::Sys,
+    parent_meta.table_id.get(),
+    guard_ts,
+  );
+  safe_point
+    .set_kv_barrier(
+      &engine.kv_backend(),
+      (guard_reg.keyspace_id(), guard_reg.service_id()),
+      guard_ts,
+      600,
+      budget,
+    )
+    .await
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+  let run_res: PgResult<()> = async {
+    for mut child_idx in missing_idx_li {
+      let meta_snapshot = child_embed.meta.clone();
+      // GIN and HNSW families are shared by physical prefix on the parent, so a
+      // child index descriptor must carry the parent index id that owns those
+      // rows instead of the freshly allocated child-only id.
+      if matches!(
+        child_idx.kind,
+        IndexKind::Gin { .. } | IndexKind::Hnsw { .. }
+      ) {
+        let Some(parent_idx) = parent_meta.index_li.iter().find(|parent_idx| {
+          index_signature_matches(parent_meta, &meta_snapshot, parent_idx, &child_idx)
+        }) else {
+          return Err(pg_error(
+            SQLSTATE_INTERNAL_ERROR,
+            format!(
+              "attached child index \"{}\" has no matching parent index",
+              child_idx.name.as_str()
+            ),
+          ));
         };
-        let child_gin_registrable = registrable;
-        let expression = child_idx
-          .key_col_li
-          .first()
-          .and_then(|cid| meta_snapshot.column(*cid))
-          .is_some_and(|col| col.pg_type != SqlType::TsVector);
-        let col_id = child_idx.key_col_li.first().copied().ok_or_else(|| {
-          pg_error(
-            SQLSTATE_INVALID_OBJECT_DEFINITION,
-            "GIN index requires at least one key column",
-          )
-        })?;
-        let alloc = gin_alloc
-          .as_ref()
-          .ok_or_else(|| internal("GIN backfill requires a document allocator"))?;
-        let mut host = EmbedGinHost::new(
-          engine,
-          EmbedGinCfg {
-            phys_table_id: parent_meta.phys_table_id,
-            index_id: child_index_id.get(),
-            tokenizer,
-            expression,
-            org_id: auth.tenant_id.get(),
-            db_id: auth.db_id.get(),
-            registrable: child_gin_registrable,
-            col_id: Some(col_id),
-            now_ms: gin_now_ms,
-            owner: Some(auth.principal_id.get()),
-          },
-          alloc,
-        )
-        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-        executor
-          .create_index_with_gin(
-            &meta_snapshot,
-            child_idx,
-            handle_col(&meta_snapshot),
-            1_024,
-            SafePointReq {
-              safe_point,
-              req: IndexBuildReq {
-                call,
-                gin: &mut host,
-              },
-            },
-          )
-          .await
+        child_idx.index_id = parent_idx.index_id;
       }
-      IndexKind::Hnsw { .. } => {
-        executor
-          .create_index_hnsw(
-            &meta_snapshot,
-            child_idx,
-            handle_col(&meta_snapshot),
-            1_024,
-            SafePointReq {
-              safe_point,
-              req: HnswBuildCall {
-                call,
-                target: HnswBuildTarget {
-                  phys_table_id: parent_meta.phys_table_id,
+      let child_index_id = child_idx.index_id;
+      let report = match &child_idx.kind {
+        IndexKind::Gin { raw } => {
+          let (registrable, tokenizer) = match catalog_store::decode_gin_kind_raw(raw)
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+          {
+            catalog_store::GinKindDecoded::Registered(tokenizer) => (true, Some(tokenizer)),
+            catalog_store::GinKindDecoded::NonRegistrable => (false, None),
+          };
+          let child_gin_registrable = registrable;
+          let expression = child_idx
+            .key_col_li
+            .first()
+            .and_then(|cid| meta_snapshot.column(*cid))
+            .is_some_and(|col| col.pg_type != SqlType::TsVector);
+          let col_id = child_idx.key_col_li.first().copied().ok_or_else(|| {
+            pg_error(
+              SQLSTATE_INVALID_OBJECT_DEFINITION,
+              "GIN index requires at least one key column",
+            )
+          })?;
+          let alloc = gin_alloc
+            .as_ref()
+            .ok_or_else(|| internal("GIN backfill requires a document allocator"))?;
+          let mut host = EmbedGinHost::new(
+            engine,
+            EmbedGinCfg {
+              phys_table_id: parent_meta.phys_table_id,
+              index_id: child_index_id.get(),
+              tokenizer,
+              expression,
+              org_id: auth.tenant_id.get(),
+              db_id: auth.db_id.get(),
+              registrable: child_gin_registrable,
+              col_id: Some(col_id),
+              now_ms: gin_now_ms,
+              owner: Some(auth.principal_id.get()),
+            },
+            alloc,
+          )
+          .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+          executor
+            .create_index_with_gin(
+              &meta_snapshot,
+              child_idx,
+              handle_col(&meta_snapshot),
+              1_024,
+              SafePointReq {
+                safe_point,
+                req: IndexBuildReq {
+                  call,
+                  gin: &mut host,
                 },
               },
-            },
-          )
-          .await
-      }
-      IndexKind::BTree => {
-        executor
-          .create_index(
-            &meta_snapshot,
-            child_idx,
-            handle_col(&meta_snapshot),
-            1_024,
-            SafePointReq {
-              safe_point,
-              req: call,
-            },
-          )
-          .await
-      }
-    };
-    let report = match report {
-      Ok(report) => report,
-      Err(err) => {
-        engine.mark_db_stale(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-          0,
-          None,
-        );
-        let _ = engine
-          .ensure_db_loaded(
+            )
+            .await
+        }
+        IndexKind::Hnsw { .. } => {
+          executor
+            .create_index_hnsw(
+              &meta_snapshot,
+              child_idx,
+              handle_col(&meta_snapshot),
+              1_024,
+              SafePointReq {
+                safe_point,
+                req: HnswBuildCall {
+                  call,
+                  target: HnswBuildTarget {
+                    phys_table_id: parent_meta.phys_table_id,
+                  },
+                },
+              },
+            )
+            .await
+        }
+        IndexKind::BTree => {
+          executor
+            .create_index(
+              &meta_snapshot,
+              child_idx,
+              handle_col(&meta_snapshot),
+              1_024,
+              SafePointReq {
+                safe_point,
+                req: call,
+              },
+            )
+            .await
+        }
+      };
+      let report = match report {
+        Ok(report) => report,
+        Err(err) => {
+          engine.mark_db_stale(
             OrgId::new(auth.tenant_id.get()),
             DatabaseId::new(auth.db_id.get()),
-            budget,
-          )
-          .await;
-        return Err(pg_error(err.sqlstate(), err.to_string()));
+            0,
+            None,
+          );
+          let _ = engine
+            .ensure_db_loaded(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              budget,
+            )
+            .await;
+          return Err(pg_error(err.sqlstate(), err.to_string()));
+        }
+      };
+      child_embed.meta = report.meta;
+      if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_embed.meta.schema_id,
+        child_embed.meta.name.as_str(),
+      ) {
+        slot.meta = child_embed.meta.clone();
       }
-    };
-    child_embed.meta = report.meta;
-    if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      child_embed.meta.schema_id,
-      child_embed.meta.name.as_str(),
-    ) {
-      slot.meta = child_embed.meta.clone();
+      engine.evict_table_store(&child_embed.meta);
     }
-    engine.evict_table_store(&child_embed.meta);
+    Ok(())
   }
-  Ok(())
+  .await;
+  if let Err(rel_err) = safe_point
+    .delete_kv_barrier(
+      &engine.kv_backend(),
+      guard_reg.keyspace_id(),
+      guard_reg.service_id(),
+      TimeoutBudget::empty(),
+    )
+    .await
+  {
+    log::warn!(
+      "failed to release partition attach index KV barrier {}: {rel_err}",
+      guard_reg.service_id()
+    );
+  }
+  run_res
 }

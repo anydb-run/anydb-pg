@@ -5,7 +5,9 @@ use std::{error, future::Future, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::try_auth_lookup,
+};
 use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use probe_store::{ProbeMetric, ProbeStore};
@@ -52,7 +54,9 @@ async fn open_session(
     .await?;
   let session = EmbedSqlSession::new(
     Rc::clone(&engine),
-    auth_lookup(org, database, role).identity,
+    try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
   );
   Ok((metric, session))
 }

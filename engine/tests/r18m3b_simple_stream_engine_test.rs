@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{OrgId, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::{
   DataRowFieldList, ExecOutput, SimpleStreamChunk, SimpleStreamStart, SqlSessionSpi,
 };
@@ -48,7 +48,9 @@ fn simple_stream_small_buffered_large_streamed_and_abort_clean() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let identity = auth_lookup(org, database, role).identity;
+    let identity = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity);
     let abort = AbortSource::new();
     let token = abort.token();
@@ -202,7 +204,9 @@ fn simple_stream_runs_stats_opt_and_enforces_txn_guards() -> TestResult {
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let identity = auth_lookup(org, database, role).identity;
+    let identity = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity);
     let abort = AbortSource::new();
     let token = abort.token();

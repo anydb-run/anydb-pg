@@ -10,9 +10,7 @@ use anydb_pg_repl::{
 use anydb_pg_server::{Incoming, Listener};
 use hio::current_net_core;
 use hio_exec::timeout;
-
-/// Signature of a PostgreSQL binary `COPY` stream.
-const PG_COPY_SIGNATURE: [u8; 11] = *b"PGCOPY\n\xff\r\n\0";
+use pg_copy_wire::BinaryWriter;
 
 /// Byte limit used by initial-`COPY` transaction rotation.
 const COPY_TXN_BYTE_MAX: usize = 4 * 1024 * 1024;
@@ -21,6 +19,7 @@ const COPY_TXN_BYTE_MAX: usize = 4 * 1024 * 1024;
 struct ByteSink {
   event_li: Vec<char>,
   row_len_li: Vec<usize>,
+  last_col_cnt: usize,
 }
 
 impl InboundSink for ByteSink {
@@ -38,7 +37,8 @@ impl InboundSink for ByteSink {
     Ok(())
   }
 
-  async fn relation(&mut self, _relation: &InboundRelation) -> Result<()> {
+  async fn relation(&mut self, relation: &InboundRelation) -> Result<()> {
+    self.last_col_cnt = relation.col_li.len();
     Ok(())
   }
 
@@ -154,9 +154,7 @@ async fn publisher(mut conn: Conn, big_len: usize) -> io::Result<()> {
   conn.write_frame(b'H', &[1, 0, 1, 0, 1]).await?;
 
   let mut first = Vec::new();
-  first.extend_from_slice(&PG_COPY_SIGNATURE);
-  first.extend_from_slice(&0_u32.to_be_bytes());
-  first.extend_from_slice(&0_u32.to_be_bytes());
+  BinaryWriter::write_header(&mut first);
   push_row(&mut first, b"a");
   let big = vec![b'x'; big_len];
   first.extend_from_slice(&1_i16.to_be_bytes());
@@ -220,6 +218,172 @@ async fn large_row_split_across_frames_still_rotates_the_copy_batch() -> io::Res
   })
   .await
   .map_err(|_| io::Error::other("copy batch test timed out"))?
+  .map_err(|err| io::Error::other(err.to_string()))?;
+  Ok(())
+}
+
+async fn wide_table_publisher(
+  mut conn: Conn,
+  total_col_cnt: usize,
+  att_list: String,
+  send_copy_row: bool,
+  copy_col_cnt: usize,
+) -> io::Result<()> {
+  conn.read_startup().await?;
+  conn.write_frame(b'R', &0_i32.to_be_bytes()).await?;
+  conn.write_frame(b'Z', b"I").await?;
+  conn.flush().await?;
+
+  let meta_q = conn
+    .read_frame()
+    .await?
+    .ok_or_else(|| io::Error::other("missing metadata query"))?;
+  assert_eq!(meta_q.tag, b'Q');
+  for attnum in 1..=total_col_cnt {
+    let att_s = attnum.to_string();
+    let name_s = format!("c{attnum}");
+    let row = encode_data_row(&[
+      Some(b"1"),
+      Some(b"d"),
+      Some(att_s.as_bytes()),
+      Some(name_s.as_bytes()),
+      Some(b"23"),
+      Some(b"-1"),
+      Some(if attnum == 1 { b"t" } else { b"f" }),
+    ]);
+    conn.write_frame(b'D', &row).await?;
+  }
+  write_ready(&mut conn, b"SELECT 1200\0").await?;
+
+  let att_q = conn
+    .read_frame()
+    .await?
+    .ok_or_else(|| io::Error::other("missing publication column query"))?;
+  assert_eq!(att_q.tag, b'Q');
+  let att_row = encode_data_row(&[Some(att_list.as_bytes())]);
+  conn.write_frame(b'D', &att_row).await?;
+  write_ready(&mut conn, b"SELECT 1\0").await?;
+
+  if send_copy_row {
+    let copy_q = conn
+      .read_frame()
+      .await?
+      .ok_or_else(|| io::Error::other("missing COPY query"))?;
+    assert_eq!(copy_q.tag, b'Q');
+    conn.write_frame(b'H', &[1, 0, 1, 0, 1]).await?;
+    let mut payload = Vec::new();
+    BinaryWriter::write_header(&mut payload);
+    payload.extend_from_slice(&(copy_col_cnt as i16).to_be_bytes());
+    for idx in 0..copy_col_cnt {
+      payload.extend_from_slice(&4_i32.to_be_bytes());
+      payload.extend_from_slice(&(idx as i32).to_be_bytes());
+    }
+    payload.extend_from_slice(&(-1_i16).to_be_bytes());
+    conn.write_frame(b'd', &payload).await?;
+    conn.write_frame(b'c', &[]).await?;
+    write_ready(&mut conn, b"COPY 1\0").await?;
+  }
+  Ok(())
+}
+
+#[hio::test]
+async fn wide_table_copy_handles_1200_columns_and_rejects_duplicate_attnum() -> io::Result<()> {
+  let listener = Listener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    NetCfg::default(),
+  )?;
+  let addr = listener.tcp_addr()?;
+  let total_cols = 1200_usize;
+  let pub_att_li: Vec<String> = (1..=1000).map(|idx| idx.to_string()).collect();
+  let pub_attrs = format!("{{{}}}", pub_att_li.join(","));
+
+  let server = async move {
+    let conn = match listener.accept().await {
+      Ok(Incoming::Conn(conn)) => conn,
+      _ => return Err(Error::Protocol("expected replication connection".into())),
+    };
+    wide_table_publisher(*conn, total_cols, pub_attrs, true, 1000)
+      .await
+      .map_err(|err| Error::Backend(err.to_string()))
+  };
+
+  let client = async move {
+    let mut cfg = SubscriberCfg::new("127.0.0.1", addr.port(), "repl", "app", "pw", "slot_w");
+    cfg.binary = true;
+    cfg.ssl_mode = SslMode::Disable;
+    cfg.publication_li = vec![String::from("pub_wide")];
+    let mut sub = PgReplSubscriber::connect(cfg).await?;
+    let mut sink = ByteSink::default();
+    let applied = sub
+      .copy_initial_table(
+        "public",
+        "wide_t",
+        &PublishedRowFilter::Unrestricted,
+        &mut sink,
+      )
+      .await?;
+    assert_eq!(applied, 1);
+    assert_eq!(sink.last_col_cnt, 1000);
+    Ok::<(), Error>(())
+  };
+
+  timeout(Duration::from_secs(15), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("wide table copy test timed out"))?
+  .map_err(|err| io::Error::other(err.to_string()))?;
+
+  // Also verify duplicate attribute numbers fail in O(C) over 1200 columns.
+  let dup_listener = Listener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    NetCfg::default(),
+  )?;
+  let dup_addr = dup_listener.tcp_addr()?;
+  let mut dup_li: Vec<String> = (1..=1199).map(|idx| idx.to_string()).collect();
+  dup_li.push(String::from("600"));
+  let dup_attrs = format!("{{{}}}", dup_li.join(","));
+
+  let dup_server = async move {
+    let conn = match dup_listener.accept().await {
+      Ok(Incoming::Conn(conn)) => conn,
+      _ => return Err(Error::Protocol("expected replication connection".into())),
+    };
+    wide_table_publisher(*conn, total_cols, dup_attrs, false, 0)
+      .await
+      .map_err(|err| Error::Backend(err.to_string()))
+  };
+
+  let dup_client = async move {
+    let mut cfg = SubscriberCfg::new("127.0.0.1", dup_addr.port(), "repl", "app", "pw", "slot_d");
+    cfg.binary = true;
+    cfg.ssl_mode = SslMode::Disable;
+    cfg.publication_li = vec![String::from("pub_dup")];
+    let mut sub = PgReplSubscriber::connect(cfg).await?;
+    let mut sink = ByteSink::default();
+    let err = sub
+      .copy_initial_table(
+        "public",
+        "wide_t",
+        &PublishedRowFilter::Unrestricted,
+        &mut sink,
+      )
+      .await
+      .expect_err("duplicate attribute number must fail");
+    assert!(
+      err.to_string().contains("repeats attribute 600"),
+      "unexpected error: {err}"
+    );
+    Ok::<(), Error>(())
+  };
+
+  timeout(Duration::from_secs(15), async {
+    hio::try_join(dup_server, dup_client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("duplicate attnum test timed out"))?
   .map_err(|err| io::Error::other(err.to_string()))?;
   Ok(())
 }

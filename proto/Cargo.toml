@@ -14,31 +14,31 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-base64.workspace = true
-getrandom.workspace = true
 hipstr.workspace = true
 ihash.workspace = true
 ipnet.workspace = true
 itoa.workspace = true
 jiff.workspace = true
 memchr.workspace = true
-pbkdf2.workspace = true
 anydb_base.workspace = true
 anydb_int.workspace = true
 anydb_spi_tenant.workspace = true
 anydb_pg_err.workspace = true
 hio_sync.workspace = true
 phf = { workspace = true, features = ["macros"] }
-sha2.workspace = true
 smallvec.workspace = true
-stringprep.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 zerocopy.workspace = true
 zmij.workspace = true
+scram_sha256.workspace = true
+pg_output.workspace = true
+pg_temporal_wire.workspace = true
+civil_date.workspace = true
 pg_numeric_wire.workspace = true
 pg_bytea.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 ctor.workspace = true
 log_init.workspace = true

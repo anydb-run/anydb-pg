@@ -4,7 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_rel_sys::UsageDeltaRow;
 use anydb_spi_rel::RelRow;
@@ -46,7 +46,12 @@ fn statement_writes_and_bytes_bucket_by_commit_hour() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, root).identity);
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, root)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
     let abort_source = AbortSource::new();
     let abort = abort_source.token();
     let budget = TimeoutBudget::empty();

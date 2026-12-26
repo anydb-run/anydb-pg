@@ -243,6 +243,31 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     )
   }
 
+  /// Builds one engine over an injected static backend bound to `(node_id, core_id)`.
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog, auto-increment or advisory construction failure.
+  pub fn from_backend_for_core(
+    backend: B,
+    cfg: &AnyDbConfig,
+    node_id: u32,
+    core_id: usize,
+  ) -> Result<Self> {
+    Self::from_parts(
+      backend,
+      Planes {
+        sys: None,
+        keyspace: None,
+        sys_keyspace: None,
+      },
+      cfg,
+      node_id,
+      core_id,
+      Rc::new(MeshLockWake::new()?),
+    )
+  }
+
   /// Builds one engine over an injected static backend with an explicit node
   /// identity and advisory release signal.
   ///
@@ -571,8 +596,15 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       continuous_cdc_loop: Cell::new(false),
       conn_slot_map: RefCell::new(HashMap::default()),
     };
-    let safe_point = Rc::new(SafePointSet::new());
+    let engine_key = Rc::as_ptr(&schema_validator) as usize;
+    let safe_point = Rc::new(SafePointSet::with_floor_hook(
+      engine_key,
+      id::on_safe_point_floor_change,
+    ));
     safe_point.register(store.keyspace.id().get());
+    if store.sys_keyspace.id() != store.keyspace.id() {
+      safe_point.register(store.sys_keyspace.id().get());
+    }
     let runtime = RuntimePlane {
       plan_cache: shared_plan_cache_bytes(PLAN_CACHE_BYTE_CAP, CachedPlanEntry::heap_bytes)
         .map_err(|err| Error::Config(Box::new(err.to_string())))?,

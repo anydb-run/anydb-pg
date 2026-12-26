@@ -1,6 +1,6 @@
 //! `RoutineHostSpi` implementation and SET CONSTRAINTS detection.
 
-use anydb_base::cold_pin;
+use anydb_base::cold_stack;
 
 use super::*;
 
@@ -10,7 +10,7 @@ impl<B: KvStore + Clone + 'static> RoutineHostSpi for EmbedRoutineHost<B> {
 
   #[inline(never)]
   async fn prepare(&mut self, sql: &str, _arg_li: &[OwnedDatum]) -> VmResult<Self::Plan> {
-    cold_pin(|| self.ensure_live_catalog())
+    cold_stack(self.ensure_live_catalog())
       .await
       .map_err(vm_error)?;
     self.prepare_handle(sql).map_err(vm_error)
@@ -22,20 +22,20 @@ impl<B: KvStore + Clone + 'static> RoutineHostSpi for EmbedRoutineHost<B> {
 
   #[inline(never)]
   async fn exec_plan(&mut self, plan: &Self::Plan, arg_li: &[OwnedDatum]) -> VmResult<u64> {
-    cold_pin(|| self.ensure_live_catalog())
+    cold_stack(self.ensure_live_catalog())
       .await
       .map_err(vm_error)?;
     loop {
       let res = match self.lookup_handle(plan) {
         Some(CachedPlanKind::Bound(bound)) => {
-          cold_pin(|| self.execute_bound(bound, arg_li.to_vec())).await
+          cold_stack(self.execute_bound(bound, arg_li.to_vec())).await
         }
-        Some(CachedPlanKind::SqlText(sql)) => cold_pin(|| self.execute_sql(&sql, arg_li)).await,
+        Some(CachedPlanKind::SqlText(sql)) => cold_stack(self.execute_sql(&sql, arg_li)).await,
         None => Err(PlError::raise("XX000", "unknown prepared plan")),
       };
       match res {
         Ok(outcome) => return Ok(u64::try_from(outcome.row_count()).unwrap_or(u64::MAX)),
-        Err(PlError::SequenceRefill) => cold_pin(|| self.refill_sequence_pending())
+        Err(PlError::SequenceRefill) => cold_stack(self.refill_sequence_pending())
           .await
           .map_err(vm_error)?,
         Err(err) => return Err(vm_error(err)),
@@ -49,22 +49,22 @@ impl<B: KvStore + Clone + 'static> RoutineHostSpi for EmbedRoutineHost<B> {
     plan: Self::Plan,
     arg_li: &[OwnedDatum],
   ) -> VmResult<Self::Cursor> {
-    cold_pin(|| self.ensure_live_catalog())
+    cold_stack(self.ensure_live_catalog())
       .await
       .map_err(vm_error)?;
     loop {
       let res = match self.lookup_handle(&plan) {
         Some(CachedPlanKind::Bound(bound)) => {
-          cold_pin(|| self.open_cursor_for_plan(bound, arg_li.to_vec())).await
+          cold_stack(self.open_cursor_for_plan(bound, arg_li.to_vec())).await
         }
         Some(CachedPlanKind::SqlText(sql)) => {
-          cold_pin(|| self.open_query_cursor(&sql, arg_li)).await
+          cold_stack(self.open_query_cursor(&sql, arg_li)).await
         }
         None => Err(PlError::raise("XX000", "unknown prepared plan")),
       };
       match res {
         Ok(cursor) => return Ok(cursor),
-        Err(PlError::SequenceRefill) => cold_pin(|| self.refill_sequence_pending())
+        Err(PlError::SequenceRefill) => cold_stack(self.refill_sequence_pending())
           .await
           .map_err(vm_error)?,
         Err(err) => return Err(vm_error(err)),
@@ -75,9 +75,9 @@ impl<B: KvStore + Clone + 'static> RoutineHostSpi for EmbedRoutineHost<B> {
   #[inline(never)]
   async fn exec_sql(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<u64> {
     loop {
-      match cold_pin(|| self.execute_sql(sql, arg_li)).await {
+      match cold_stack(self.execute_sql(sql, arg_li)).await {
         Ok(outcome) => return Ok(u64::try_from(outcome.row_count()).unwrap_or(u64::MAX)),
-        Err(PlError::SequenceRefill) => cold_pin(|| self.refill_sequence_pending())
+        Err(PlError::SequenceRefill) => cold_stack(self.refill_sequence_pending())
           .await
           .map_err(vm_error)?,
         Err(err) => return Err(vm_error(err)),
@@ -88,9 +88,9 @@ impl<B: KvStore + Clone + 'static> RoutineHostSpi for EmbedRoutineHost<B> {
   #[inline(never)]
   async fn open_cursor(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<Self::Cursor> {
     loop {
-      match cold_pin(|| self.open_query_cursor(sql, arg_li)).await {
+      match cold_stack(self.open_query_cursor(sql, arg_li)).await {
         Ok(cursor) => return Ok(cursor),
-        Err(PlError::SequenceRefill) => cold_pin(|| self.refill_sequence_pending())
+        Err(PlError::SequenceRefill) => cold_stack(self.refill_sequence_pending())
           .await
           .map_err(vm_error)?,
         Err(err) => return Err(vm_error(err)),
@@ -105,9 +105,9 @@ impl<B: KvStore + Clone + 'static> RoutineHostSpi for EmbedRoutineHost<B> {
   #[inline(never)]
   async fn eval_host_op(&mut self, op: &HostOp, arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
     loop {
-      match cold_pin(|| self.eval_op(op, arg_li)).await {
+      match cold_stack(self.eval_op(op, arg_li)).await {
         Ok(val) => return Ok(val),
-        Err(PlError::SequenceRefill) => cold_pin(|| self.refill_sequence_pending())
+        Err(PlError::SequenceRefill) => cold_stack(self.refill_sequence_pending())
           .await
           .map_err(vm_error)?,
         Err(err) => return Err(vm_error(err)),
@@ -117,17 +117,17 @@ impl<B: KvStore + Clone + 'static> RoutineHostSpi for EmbedRoutineHost<B> {
 
   #[inline(never)]
   async fn push_savepoint(&mut self) -> VmResult<()> {
-    cold_pin(|| self.push_live_sp()).await.map_err(vm_error)
+    cold_stack(self.push_live_sp()).await.map_err(vm_error)
   }
 
   #[inline(never)]
   async fn release_savepoint(&mut self) -> VmResult<()> {
-    cold_pin(|| self.release_live_sp()).await.map_err(vm_error)
+    cold_stack(self.release_live_sp()).await.map_err(vm_error)
   }
 
   #[inline(never)]
   async fn rollback_savepoint(&mut self) -> VmResult<()> {
-    cold_pin(|| self.rollback_live_sp()).await.map_err(vm_error)
+    cold_stack(self.rollback_live_sp()).await.map_err(vm_error)
   }
 
   fn savepoint_depth(&self) -> usize {
@@ -136,14 +136,12 @@ impl<B: KvStore + Clone + 'static> RoutineHostSpi for EmbedRoutineHost<B> {
 
   #[inline(never)]
   async fn commit(&mut self) -> VmResult<()> {
-    cold_pin(|| self.commit_live_txn()).await.map_err(vm_error)
+    cold_stack(self.commit_live_txn()).await.map_err(vm_error)
   }
 
   #[inline(never)]
   async fn rollback(&mut self) -> VmResult<()> {
-    cold_pin(|| self.rollback_live_txn())
-      .await
-      .map_err(vm_error)
+    cold_stack(self.rollback_live_txn()).await.map_err(vm_error)
   }
 
   async fn emit_notice(&mut self, diagnostic: Diagnostic) -> VmResult<()> {

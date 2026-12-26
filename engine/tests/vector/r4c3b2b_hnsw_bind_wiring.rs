@@ -14,7 +14,7 @@ use anydb_index::{
   HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_vector, hnsw_node_id,
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_tuple::decode_i64;
 use hio::MockRuntime;
@@ -114,7 +114,10 @@ async fn bind_session(
     )
     .await
     .map_err(|err| err.to_string())?;
-  let auth = auth_lookup(org, database, role).identity.clone();
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
   Ok(EmbedSqlSession::new(Rc::clone(engine), auth))
 }
 
@@ -330,7 +333,8 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
         )
         .await
         .map_err(|err| err.to_string())?;
-      let auth = auth_lookup(org.clone(), database.clone(), role)
+      let auth = try_auth_lookup(org.clone(), database.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
         .identity
         .clone();
       let engine = Rc::new(engine);

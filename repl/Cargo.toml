@@ -33,6 +33,7 @@ thiserror.workspace = true
 smallvec.workspace = true
 hio_conn.workspace = true
 pg_bytea.workspace = true
+pg_copy_wire.workspace = true
 wsieve.workspace = true
 
 [dev-dependencies]

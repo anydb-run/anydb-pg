@@ -9,6 +9,7 @@ use anydb_pg_sysview::{
   ReplicationMeta,
 };
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::TenantId;
 
 use super::{prelude::*, *};
 use crate::{
@@ -691,12 +692,13 @@ pub(super) fn advisory_session_of(backend_pid: i32) -> u64 {
 
 pub(super) fn build_plugin_reg_for_query<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
-  org_id: OrgId,
+  tenant_id: TenantId,
   db_id: DatabaseId,
   udf_eval: UdfHook<'_, B>,
   guc: &HashMap<String, String>,
 ) -> Rc<RefCell<PluginRegistry>> {
-  let scope: PluginScope = engine.plugin_scope(org_id, db_id);
+  let org_id = OrgId::new(tenant_id.get());
+  let scope: PluginScope = engine.plugin_scope_for_tenant(tenant_id, db_id);
   let sql_li = engine.tier2.sql_function_li(org_id, db_id);
   // Always hand the query an isolated view: `set_limit` and `SetConfigOption`
   // mutate the registry of the call context, and a clone of the shared core

@@ -1,5 +1,6 @@
 use anydb_base::RoleId;
 use anydb_pg_engine::CreateRoleSpec;
+use anydb_rel_sys::TenantChildRow;
 use anydb_spi_type::EngineMask;
 
 use super::*;
@@ -89,11 +90,15 @@ fn anydb_schema_reads_enforce_tenant_isolation_and_hide_verifier() -> TestResult
 
     let mut root_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(root_meta, root_db, root_role).identity,
+      try_auth_lookup(root_meta, root_db, root_role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
     let mut tenant_a_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant_a.clone(), db_a, role_a).identity,
+      try_auth_lookup(tenant_a.clone(), db_a, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
     );
 
     // A. Root admin reads across tenants and sees `database_ext` (table ID 22).
@@ -167,6 +172,79 @@ fn anydb_schema_reads_enforce_tenant_isolation_and_hide_verifier() -> TestResult
       attr_rows.is_empty(),
       "pg_attribute must not expose hidden column `verifier`"
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn ar73_03_corrupt_zero_child_id_reports_internal_error() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let pg_cfg = AnyDbConfig::default();
+    let sys_cfg = AnyDbConfig {
+      keyspace: String::from("anydb_sys_ar73_03"),
+      ..AnyDbConfig::default()
+    };
+    let pg_ks = support::resolve_keyspace(&cluster, &pg_cfg)?;
+    let sys_ks = support::resolve_keyspace(&cluster, &sys_cfg)?;
+    let engine = Rc::new(EngineCtx::from_backends_with_keyspace(
+      cluster.scoped(pg_ks.clone()),
+      pg_ks,
+      cluster.scoped(sys_ks.clone()),
+      sys_ks,
+      &pg_cfg,
+    )?);
+    let pg_schemas: Vec<_> = PgModule.static_schema_li().iter().collect();
+    engine.register_static_schemas(&pg_schemas);
+
+    engine
+      .tenant_plane()
+      .bootstrap_root(EngineMask::one(EngineId::PG).unwrap_or_default())
+      .await?;
+    let (tenant_a, db_a, role_a) = engine
+      .seed(
+        "ar73_03_org",
+        "ar73_03_db",
+        "ar73_03_admin",
+        TimeoutCeiling::default(),
+      )
+      .await?;
+    let tenant_a_tid =
+      TenantId::new(tenant_a.tenant_id).ok_or("seeded tenant must have non-zero tenant_id")?;
+    let mut corrupt_txn = engine
+      .rel_catalog()
+      .begin(
+        tenant_a_tid,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        TenantChildRow::TABLE,
+      )
+      .await?;
+    TenantChildRow::put(
+      &mut corrupt_txn,
+      &TenantChildRow {
+        parent_id: tenant_a.tenant_id,
+        name: String::from("corrupt_zero_child"),
+        child_id: 0,
+      },
+    )
+    .await?;
+    corrupt_txn.commit().await?;
+
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(tenant_a, db_a, role_a)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
+    expect_sqlstate(
+      &mut sess,
+      "SELECT tenant_id FROM anydb.tenant ORDER BY tenant_id",
+      "XX000",
+    )
+    .await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

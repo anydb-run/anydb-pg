@@ -560,8 +560,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         SchemaId::new(0),
         PrincipalRow::TABLE,
       )
-      .await
-      .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+      .await?;
     let row = PrincipalRow::get(
       &txn,
       &PrincipalRowKey {
@@ -569,8 +568,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         principal_id: role_id.get(),
       },
     )
-    .await
-    .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+    .await?;
     let _ = txn.rollback().await;
     Ok(row.is_some())
   }

@@ -10,7 +10,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{OrgId, RawUsageDelta, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_rel_sys::{PrincipalRow, TenantChildRow, UsageRollupRow};
 use anydb_spi_kv::KvStore;
@@ -90,7 +90,7 @@ fn rl9_04_joint_billing_query_uses_single_colocated_scan_and_single_tenant_disco
     let (org, db, alice) = engine
       .seed("root", "rl904_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), db.clone(), alice).identity;
+    let auth = try_auth_lookup(org.clone(), db.clone(), alice).expect("auth lookup requires non-zero tenant and role ids").identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     let store = engine.usage_store()?;

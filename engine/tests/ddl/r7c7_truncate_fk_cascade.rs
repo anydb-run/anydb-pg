@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use auth::login;
 use hio::MockRuntime;
@@ -35,7 +35,12 @@ async fn setup(
     .await
     .map_err(|e| e.to_string())?;
   let org_auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
-  let admin = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+  let admin = EmbedSqlSession::new(
+    Rc::clone(&engine),
+    try_auth_lookup(org, db, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity,
+  );
   Ok((engine, admin, org_auth))
 }
 

@@ -75,6 +75,17 @@ fn clear_advisory_all(engine_key: usize, session: u64) {
   });
 }
 
+/// Snapshot registration slot reserved for active keyspace safe-point barriers.
+const SAFE_POINT_BARRIER_REG_ID: u64 = 1_u64 << 62;
+
+/// Synchronizes the core's active safe-point barrier floor into `CoreSnapshotState`.
+pub(crate) fn on_safe_point_floor_change(engine_key: usize, floor: Option<u64>) {
+  match floor {
+    Some(ts) if ts != 0 => register_node_snapshot(engine_key, SAFE_POINT_BARRIER_REG_ID, ts),
+    _ => release_node_snapshot(engine_key, SAFE_POINT_BARRIER_REG_ID),
+  }
+}
+
 /// Registration guard of one core in its per-instance watermark client table.
 pub(crate) struct NodeCoreSlot {
   pub(crate) engine_key: usize,

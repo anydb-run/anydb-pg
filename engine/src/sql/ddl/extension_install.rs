@@ -171,7 +171,7 @@ pub(super) async fn install_named_extension<B: KvStore + Clone + 'static>(
     txn
   } else {
     owned_txn = Rc::new(RefCell::new(PluginTxnState::new(
-      engine.plugin_scope(OrgId::new(auth.tenant_id.get()), db_id),
+      engine.plugin_scope_for_tenant(auth.tenant_id, db_id),
     )));
     &owned_txn
   };
@@ -190,7 +190,7 @@ pub(super) async fn install_named_extension<B: KvStore + Clone + 'static>(
     };
     // Run the install script before writing the catalog row so a failing native
     // extension never shows up as installed in `SYS_META_EXT`.
-    let scope = engine.plugin_scope(OrgId::new(auth.tenant_id.get()), db_id);
+    let scope = engine.plugin_scope_for_tenant(auth.tenant_id, db_id);
     let needs_script = !engine.plugin.reg.borrow().is_installed_in(scope, name);
     if needs_script {
       run_extension_script_li(
@@ -360,10 +360,7 @@ pub(super) async fn exec_alter_extension<B: KvStore + Clone + 'static>(
       let existing = db_extension_record(engine, auth, txn.as_ref(), &name, budget)
         .await?
         .ok_or_else(|| extension_missing(&name))?;
-      let scope = engine.plugin_scope(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-      );
+      let scope = engine.plugin_scope_for_tenant(auth.tenant_id, DatabaseId::new(auth.db_id.get()));
       let owned_txn;
       let active_txn = if let Some(state_rc) = plugin_txn {
         state_rc
@@ -413,9 +410,8 @@ pub(super) async fn exec_alter_extension<B: KvStore + Clone + 'static>(
       let existing = db_extension_record(engine, auth, txn.as_ref(), &name, budget)
         .await?
         .ok_or_else(|| extension_missing(&name))?;
-      let org_id = OrgId::new(auth.tenant_id.get());
       let db_id = DatabaseId::new(auth.db_id.get());
-      let scope = engine.plugin_scope(org_id, db_id);
+      let scope = engine.plugin_scope_for_tenant(auth.tenant_id, db_id);
       let owned_txn;
       let active_txn = if let Some(state_rc) = plugin_txn {
         state_rc
