@@ -428,14 +428,21 @@ fn cold_load_empty_db_scans_zero_pairs_and_locks_single_table_db_prefix() -> Tes
       query_scalar(&mut cold_sess_a, "SELECT nextval('seq_a')").await?,
       "42"
     );
-    let err = cold_sess_a
+    let diag = match cold_sess_a
       .execute_simple(
         "SELECT * FROM v_b",
         TimeoutBudget::empty(),
         &AbortSource::new().token(),
       )
-      .await;
-    assert!(err.is_err(), "tenant B view must never leak into tenant A");
+      .await
+    {
+      Err(diag) => diag,
+      Ok(_) => return Err("tenant B view must never leak into tenant A".into()),
+    };
+    assert_eq!(
+      diag.sqlstate, "42P01",
+      "tenant B view must resolve as an undefined relation in tenant A"
+    );
 
     // 3. Fail closed with `CorruptKey` if a scan yields an out-of-table or cross-tenant key.
     for forged_key in [

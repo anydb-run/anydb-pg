@@ -3,11 +3,10 @@
 //! The feed body lives in [`anydb_runtime`]; this file binds it to the store,
 //! restarts it after a terminal poll failure and fences tenant retry growth.
 
-use core::{cell::RefCell, mem::take, result::Result as CoreResult};
-use std::{
-  collections::VecDeque,
-  rc::{Rc, Weak},
-};
+use core::result::Result as CoreResult;
+use std::rc::Rc;
+
+mod tenant;
 
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_catalog::{
@@ -24,10 +23,11 @@ use anydb_spi_rel::{RelRow, SpiRowCodec, StaticTable};
 use anydb_spi_sql::ChangeOp;
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{KeyspaceSlot, RowCodec, RowScratch};
-use hio::{Either, rt::PlatWake, select, try_spawn_local, yield_now};
+use hio::{Either, rt::PlatWake, select, yield_now};
 use hio_chan::{MAsyncRx, mpmc};
-use hio_sync::{AbortSource, AbortToken, Notify};
+use hio_sync::Notify;
 use ihash::HashSet;
+use tenant::{TENANT_CDC_RETRY_CAP, TenantCdcState};
 
 use super::AnyDbInstance;
 use crate::{
@@ -236,6 +236,28 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> AnyDbInstance<B, 
     (st.retry_li.len(), st.retry_set.len())
   }
 
+  /// Observes `(retry_events, distinct_tenants, retry_ts, in_flight)` for tests.
+  #[doc(hidden)]
+  pub fn tenant_cdc_retry_observer(&self) -> impl Fn() -> (usize, usize, u64, bool) + 'static {
+    let queue = Rc::clone(&self.cdc.tenant_cdc.queue);
+    move || {
+      let st = queue.borrow();
+      (
+        st.retry_li.len(),
+        st.retry_set.len(),
+        st.retry_ts.get(),
+        st.in_flight,
+      )
+    }
+  }
+
+  /// Injects a retry batch directly into the tenant CDC buffer for concurrency tests.
+  #[doc(hidden)]
+  pub fn tenant_cdc_retry_injector(&self) -> impl Fn(u64, Vec<CdcEvent>, bool) -> bool + 'static {
+    let queue = Rc::clone(&self.cdc.tenant_cdc.queue);
+    move |ts, ev_li, set_gap| queue.borrow_mut().push_retry(Tso::new(ts), ev_li, set_gap)
+  }
+
   /// Marks every catalog cache dirty and restarts the feed after a poll failure.
   pub(crate) fn recover_cdc(&mut self, err: anydb_cdc::Error) -> Error {
     let ts = Tso::new(self.cdc_checkpoint());
@@ -435,276 +457,6 @@ pub(crate) fn apply_node_lease_change_li<B: KvStore + Clone + 'static, S: CdcFee
     }
   }
   Ok(())
-}
-
-const TENANT_CDC_QUEUE_CAP: usize = 64;
-const TENANT_CDC_TASK_TENANT_CAP: usize = 64;
-/// Hard cap of the tenant CDC retry buffer, in events and distinct tenants.
-const TENANT_CDC_RETRY_CAP: usize = TENANT_CDC_QUEUE_CAP * TENANT_CDC_TASK_TENANT_CAP;
-
-struct TenantCdcTask {
-  max_ts: Tso,
-  tenant_set: HashSet<u64>,
-  event_li: Vec<CdcEvent>,
-}
-
-#[derive(Default)]
-struct TenantCdcQueue {
-  pending: VecDeque<TenantCdcTask>,
-  in_flight: bool,
-  retry_set: HashSet<u64>,
-  retry_li: Vec<CdcEvent>,
-  retry_ts: Tso,
-  gap_ts: Option<Tso>,
-}
-
-impl TenantCdcQueue {
-  /// Appends retry events inside [`TENANT_CDC_RETRY_CAP`], dropping the rest
-  /// and reporting saturation so the caller recovers from the CDC checkpoint.
-  fn push_retry(&mut self, ts: Tso, event_li: Vec<CdcEvent>, set_gap: bool) -> bool {
-    let mut saturated = false;
-    for ev in event_li {
-      let Some((org_id, ..)) = RuntimeInvalidation::parse_colocated_row_key(ev.key.as_slice())
-      else {
-        continue;
-      };
-      if self.retry_li.len() >= TENANT_CDC_RETRY_CAP && !self.retry_set.contains(&org_id.get()) {
-        saturated = true;
-        break;
-      }
-      if self.retry_set.insert(org_id.get()) {
-        self.retry_li.push(ev);
-      }
-    }
-    self.retry_ts = self.retry_ts.max(ts);
-    if saturated {
-      log::warn!(
-        "anydb: tenant CDC retry buffer fenced at {} events, ts {}",
-        TENANT_CDC_RETRY_CAP,
-        ts.get()
-      );
-    }
-    if saturated || set_gap {
-      self.gap_ts = Some(self.gap_ts.map_or(ts, |cur| cur.max(ts)));
-    }
-    saturated
-  }
-}
-
-/// Re-queues `(tenant, event)` pairs rejected by the FIFO queue or its worker.
-fn retry_pending_events(st: &mut TenantCdcQueue, max_ts: Tso, events: Vec<(u64, CdcEvent)>) {
-  let ev_li: Vec<CdcEvent> = events.into_iter().map(|(_, ev)| ev).collect();
-  st.push_retry(max_ts, ev_li, false);
-}
-
-/// Instance-owned bounded FIFO coordinator for ordered `TenantPlane::apply_cdc`.
-pub(super) struct TenantCdcState {
-  queue: Rc<RefCell<TenantCdcQueue>>,
-  wake: Rc<Notify>,
-  idle_notify: Rc<Notify>,
-  feed_wake: Rc<Notify>,
-  worker_abort: AbortSource,
-  worker_started: bool,
-}
-
-impl Drop for TenantCdcState {
-  fn drop(&mut self) {
-    self.shutdown();
-  }
-}
-
-impl TenantCdcState {
-  fn new(feed_wake: Rc<Notify>) -> Self {
-    Self {
-      queue: Rc::new(RefCell::new(TenantCdcQueue::default())),
-      wake: Rc::new(Notify::new()),
-      idle_notify: Rc::new(Notify::new()),
-      feed_wake,
-      worker_abort: AbortSource::new(),
-      worker_started: false,
-    }
-  }
-
-  fn shutdown(&mut self) {
-    self.worker_abort.abort();
-    self.wake.notify_waiter_li();
-    self.idle_notify.notify_waiter_li();
-  }
-
-  async fn replay_failed<B: KvStore + Clone + 'static>(
-    &self,
-    engine: &Rc<EngineCtx<B>>,
-  ) -> CoreResult<(), Tso> {
-    let stop = self.worker_abort.token();
-    if self.queue.borrow().retry_li.is_empty() {
-      return Ok(());
-    }
-    while self.queue.borrow().in_flight && !stop.is_aborted() {
-      self.idle_notify.notified().await;
-    }
-    if stop.is_aborted() {
-      return Err(self.queue.borrow().retry_ts);
-    }
-    let (ev_li, retry_ts) = {
-      let mut st = self.queue.borrow_mut();
-      if st.retry_li.is_empty() {
-        return Ok(());
-      }
-      st.retry_set.clear();
-      (take(&mut st.retry_li), st.retry_ts)
-    };
-    if let Err(err) = engine.tenant_plane().apply_cdc(&ev_li).await {
-      log::warn!(
-        "anydb: tenant CDC replay failed at ts {}: {err}",
-        retry_ts.get()
-      );
-      self.queue.borrow_mut().push_retry(retry_ts, ev_li, false);
-      return Err(retry_ts);
-    }
-    {
-      let mut st = self.queue.borrow_mut();
-      st.retry_ts = Tso::ZERO;
-      if st.gap_ts.is_some_and(|gap_ts| gap_ts <= retry_ts) {
-        st.gap_ts = None;
-      }
-    }
-    self.wake.notify_one();
-    Ok(())
-  }
-
-  fn enqueue<B: KvStore + Clone + 'static>(
-    &mut self,
-    engine: &Rc<EngineCtx<B>>,
-    max_ts: Tso,
-    events: Vec<(u64, CdcEvent)>,
-  ) -> CoreResult<(), Tso> {
-    if !self.worker_started {
-      let token = self.worker_abort.token();
-      if token.is_aborted()
-        || try_spawn_local(run_tenant_cdc_worker(
-          Rc::downgrade(engine),
-          Rc::downgrade(&self.queue),
-          Rc::clone(&self.wake),
-          Rc::clone(&self.idle_notify),
-          Rc::clone(&self.feed_wake),
-          token,
-        ))
-        .is_err()
-      {
-        log::error!(
-          "anydb: tenant CDC worker unavailable, fencing ts {}",
-          max_ts.get()
-        );
-        retry_pending_events(&mut self.queue.borrow_mut(), max_ts, events);
-        return Err(max_ts);
-      }
-      self.worker_started = true;
-    }
-
-    let mut st = self.queue.borrow_mut();
-    if let Some(existing) = st.pending.back_mut()
-      && existing.tenant_set.len() < TENANT_CDC_TASK_TENANT_CAP
-    {
-      existing.max_ts = existing.max_ts.max(max_ts);
-      for (tid, ev) in events {
-        if existing.tenant_set.insert(tid) {
-          existing.event_li.push(ev);
-        }
-      }
-      self.wake.notify_one();
-      return Ok(());
-    }
-
-    if st.pending.len() >= TENANT_CDC_QUEUE_CAP {
-      log::error!(
-        "anydb: tenant CDC FIFO queue saturated at {} tasks, fencing ts {}",
-        st.pending.len(),
-        max_ts.get()
-      );
-      retry_pending_events(&mut st, max_ts, events);
-      return Err(max_ts);
-    }
-
-    let mut tenant_set = HashSet::default();
-    let mut event_li = Vec::with_capacity(events.len());
-    for (tid, ev) in events {
-      if tenant_set.insert(tid) {
-        event_li.push(ev);
-      }
-    }
-    st.pending.push_back(TenantCdcTask {
-      max_ts,
-      tenant_set,
-      event_li,
-    });
-    self.wake.notify_one();
-    Ok(())
-  }
-}
-
-async fn run_tenant_cdc_worker<B: KvStore + Clone + 'static>(
-  engine: Weak<EngineCtx<B>>,
-  queue: Weak<RefCell<TenantCdcQueue>>,
-  wake: Rc<Notify>,
-  idle_notify: Rc<Notify>,
-  feed_wake: Rc<Notify>,
-  stop: AbortToken,
-) {
-  while !stop.is_aborted() {
-    let next = {
-      let Some(queue_rc) = queue.upgrade() else {
-        break;
-      };
-      let mut st = queue_rc.borrow_mut();
-      if st.gap_ts.is_some() || !st.retry_li.is_empty() {
-        None
-      } else if let Some(task) = st.pending.pop_front() {
-        st.in_flight = true;
-        Some(task)
-      } else {
-        None
-      }
-    };
-    let Some(task) = next else {
-      match select(wake.notified(), stop.aborted()).await {
-        Either::Left(()) => continue,
-        Either::Right(()) => break,
-      }
-    };
-    let apply_res = {
-      let Some(engine_rc) = engine.upgrade() else {
-        break;
-      };
-      let plane = engine_rc.tenant_plane();
-      match select(plane.apply_cdc(&task.event_li), stop.aborted()).await {
-        Either::Left(res) => Some(res),
-        Either::Right(()) => None,
-      }
-    };
-    let Some(queue_rc) = queue.upgrade() else {
-      break;
-    };
-    let mut st = queue_rc.borrow_mut();
-    st.in_flight = false;
-    match apply_res {
-      None => {
-        idle_notify.notify_waiter_li();
-        break;
-      }
-      Some(Ok(_)) => {
-        idle_notify.notify_waiter_li();
-      }
-      Some(Err(err)) => {
-        log::error!(
-          "anydb: ordered tenant CDC apply failed at ts {}: {err}",
-          task.max_ts.get()
-        );
-        st.push_retry(task.max_ts, task.event_li, true);
-        feed_wake.notify_one();
-        idle_notify.notify_waiter_li();
-      }
-    }
-  }
 }
 
 fn decode_principal_row(raw: &[u8], scratch: &mut RowScratch) -> CoreResult<PrincipalRow, String> {

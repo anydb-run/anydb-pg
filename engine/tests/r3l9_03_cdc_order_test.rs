@@ -35,6 +35,9 @@ use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
+#[path = "r3l9_03_cdc_order/ur3_11.rs"]
+mod ur3_11;
+
 thread_local! {
   static BATCH_QUEUE: RefCell<VecDeque<CdcChangeBatch>> = const { RefCell::new(VecDeque::new()) };
 }
@@ -548,16 +551,18 @@ fn r3l9_03_corrupt_principal_row_revokes_fail_closed_and_dedups_user_revokes() -
       eve_session.is_terminated(),
       "corrupt PrincipalRow CDC payload must terminate active sessions fail-closed"
     );
-    assert!(
-      eve_session
-        .execute_simple(
-          "SELECT 1",
-          TimeoutBudget::empty(),
-          &AbortSource::new().token()
-        )
-        .await
-        .is_err()
-    );
+    let diag = match eve_session
+      .execute_simple(
+        "SELECT 1",
+        TimeoutBudget::empty(),
+        &AbortSource::new().token(),
+      )
+      .await
+    {
+      Err(diag) => diag,
+      Ok(_) => return Err("terminated session must reject further statements".into()),
+    };
+    assert_eq!(diag.sqlstate, "57P01");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
