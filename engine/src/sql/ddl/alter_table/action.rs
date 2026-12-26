@@ -207,6 +207,7 @@ pub(super) async fn apply_alter_action<
       if set_not_null || type_changed {
         exec_validate_column_rewrite(ColumnRewriteReq {
           engine,
+          auth,
           bridge,
           scan_meta: &embed.meta,
           old_col: &old_col,

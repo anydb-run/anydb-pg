@@ -115,9 +115,13 @@ fn colliding_low32_tso_and_reserved_low32_get_distinct_normal_xmin() -> TestResu
     assert_eq!(ts_a as u32, ts_b as u32);
 
     metric.scripted_tso_q.borrow_mut().push_back(ts_a);
+    run_sql(&mut session, "BEGIN").await?;
     run_sql(&mut session, "INSERT INTO r14p1_t VALUES (1, 10)").await?;
+    run_sql(&mut session, "COMMIT").await?;
     metric.scripted_tso_q.borrow_mut().push_back(ts_b);
+    run_sql(&mut session, "BEGIN").await?;
     run_sql(&mut session, "INSERT INTO r14p1_t VALUES (2, 20)").await?;
+    run_sql(&mut session, "COMMIT").await?;
 
     let xmin_a = load_row_xmin(&engine, ks_id, org_id, db_id, "r14p1_t", 1).await?;
     let xmin_b = load_row_xmin(&engine, ks_id, org_id, db_id, "r14p1_t", 2).await?;
@@ -136,9 +140,13 @@ fn colliding_low32_tso_and_reserved_low32_get_distinct_normal_xmin() -> TestResu
     assert_eq!(reserved_2 as u32, 2);
 
     metric.scripted_tso_q.borrow_mut().push_back(reserved_1);
+    run_sql(&mut session, "BEGIN").await?;
     run_sql(&mut session, "INSERT INTO r14p1_t VALUES (3, 30)").await?;
+    run_sql(&mut session, "COMMIT").await?;
     metric.scripted_tso_q.borrow_mut().push_back(reserved_2);
+    run_sql(&mut session, "BEGIN").await?;
     run_sql(&mut session, "INSERT INTO r14p1_t VALUES (4, 40)").await?;
+    run_sql(&mut session, "COMMIT").await?;
 
     let xmin_3 = load_row_xmin(&engine, ks_id, org_id, db_id, "r14p1_t", 3).await?;
     let xmin_4 = load_row_xmin(&engine, ks_id, org_id, db_id, "r14p1_t", 4).await?;

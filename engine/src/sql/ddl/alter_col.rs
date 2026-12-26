@@ -1,13 +1,16 @@
 //! Column rewrite validation, descriptor CAS helpers, and online `ADD COLUMN`.
 
-use anydb_base::{DatabaseId, SqlDecimal};
+use core::mem::replace;
+
+use anydb_base::{DatabaseId, RawUsageDelta, SqlDecimal};
 use anydb_pg_err::{
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_NOT_NULL_VIOLATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
   SQLSTATE_STRING_DATA_LENGTH_MISMATCH, SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
 };
 use anydb_plan::numeric_bounds;
 use anydb_spi_kv::KvStore;
-use anydb_tuple::RowKeyAad;
+use anydb_store::{PreparedRow, encode_table_row_xmin_with_cap, fixed_col_width};
+use anydb_tuple::{RowKeyAad, RowV2};
 
 use super::prelude::*;
 use crate::{engine::OrgId, sql::dml_host::coerce_for_column};
@@ -80,6 +83,7 @@ pub(super) async fn flush_alter_table_ext<B: KvStore + Clone + 'static>(
 /// Inputs of one pre-rewrite column validation.
 pub(super) struct ColumnRewriteReq<'a, 'b, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
+  pub(super) auth: &'a SessionIdentity,
   pub(super) bridge: Option<&'a BridgeCtx<'b, B>>,
   /// Table descriptor as it existed before the `ALTER COLUMN` mutated it.
   pub(super) scan_meta: &'a TableMeta,
@@ -143,13 +147,9 @@ fn encoding_width(ty: SqlType) -> u8 {
   }
 }
 
-/// Whether changing `old` to `new` requires rewriting stored rows and
-/// rebuilding dependent indexes.
-///
-/// Only same-class, non-narrowing changes keep Row v2 payloads and index keys
-/// byte-identical. A typmod change keeps the same pg_type and is validated
-/// separately against every stored value.
-fn type_change_needs_rewrite(old: &ColumnMeta, new: &ColumnMeta) -> bool {
+/// Whether changing `old` to `new` alters the storage encoding class or
+/// narrows an integer/float representation (disallowed on populated tables).
+fn encoding_or_narrowing_rewrite(old: &ColumnMeta, new: &ColumnMeta) -> bool {
   if old.pg_type == new.pg_type {
     if old.pg_type.is_array() || old.pg_type == SqlType::AnyArray {
       return old.elem_type != new.elem_type;
@@ -174,6 +174,13 @@ fn type_change_needs_rewrite(old: &ColumnMeta, new: &ColumnMeta) -> bool {
       encoding_width(new.pg_type) < encoding_width(old.pg_type)
     }
   }
+}
+
+/// Whether widening `old` to `new` keeps the index-key/value class intact while
+/// changing the dense Row v2 fixed-section byte width (e.g. `int4 -> int8`).
+fn dense_width_rewrite(old: &ColumnMeta, new: &ColumnMeta) -> bool {
+  !encoding_or_narrowing_rewrite(old, new)
+    && fixed_col_width(old.pg_type) != fixed_col_width(new.pg_type)
 }
 
 /// Whether any index or non-null constraint depends on `col_id`'s stored key.
@@ -318,6 +325,19 @@ struct RewriteCheck<'a> {
   dependent_storage: bool,
 }
 
+/// Coerces one existing value to `new_col`'s declared type for `ALTER COLUMN TYPE`.
+fn coerce_column_value(new_col: &ColumnMeta, value: OwnedDatum) -> PgResult<OwnedDatum> {
+  if value.is_null() {
+    return Ok(OwnedDatum::Null);
+  }
+  match (&value, new_col.pg_type) {
+    (OwnedDatum::Bool(flag), ty) if ty.is_integer() => {
+      coerce_for_column(new_col, OwnedDatum::Int8(i64::from(*flag)))
+    }
+    _ => coerce_for_column(new_col, value),
+  }
+}
+
 /// Keeps `missing_val` strictly aligned with `new_col.pg_type` after
 /// `ALTER COLUMN TYPE`.
 pub(super) fn sync_missing_val_for_type(
@@ -327,22 +347,68 @@ pub(super) fn sync_missing_val_for_type(
   let Some(existing) = new_col.missing_val.take() else {
     return Ok(());
   };
-  if type_change_needs_rewrite(old_col, new_col) {
+  if encoding_or_narrowing_rewrite(old_col, new_col) {
     // Validation already rejected any table that still has rows reading this
-    // missing value under the old encoding, so no row depends on it.
+    // missing value under an incompatible encoding, so no row depends on it.
     return Ok(());
   }
-  let coerced = match (&existing, new_col.pg_type) {
-    (OwnedDatum::Bool(flag), ty) if ty.is_integer() => {
-      coerce_for_column(new_col, OwnedDatum::Int8(i64::from(*flag)))?
-    }
-    _ => coerce_for_column(new_col, existing)?,
-  };
+  let coerced = coerce_column_value(new_col, existing)?;
   validate_typmod_narrowing(old_col, new_col, &coerced)?;
   if matches!(&coerced, OwnedDatum::Numeric(dec) if !dec.is_finite()) {
     new_col.has_non_finite_numeric = true;
   }
   new_col.missing_val = (!coerced.is_null()).then_some(coerced);
+  Ok(())
+}
+
+/// Pre-built target store used when widening a dense Row v2 fixed column.
+struct DenseRewriteTarget<'a> {
+  store: TableStore,
+  full_proj: Vec<ColId>,
+  target_col: &'a ColumnMeta,
+}
+
+/// Re-encodes one dense persistent row whose fixed-section width changed.
+fn rewrite_dense_row<B: KvStore>(
+  txn: &mut SqlTxn<B>,
+  old_store: &TableStore,
+  target: &DenseRewriteTarget<'_>,
+  prepared: &PreparedRow<'_>,
+  key: &[u8],
+  old_len: usize,
+  keyspace_id: anydb_spi_type::KeyspaceId,
+) -> PgResult<()> {
+  let mut value_li = prepared
+    .decode_row_li(&target.full_proj)
+    .map_err(store_diag)?;
+  for (id, val) in &mut value_li {
+    if *id == target.target_col.col_id {
+      *val = coerce_column_value(target.target_col, replace(val, OwnedDatum::Null))?;
+    }
+  }
+  value_li.sort_unstable_by_key(|(id, _)| id.get());
+  let aad = RowKeyAad::new(keyspace_id, key);
+  let new_raw = encode_table_row_xmin_with_cap(
+    target.store.row_schema(),
+    &value_li,
+    prepared.xmin(),
+    aad,
+    old_len.saturating_add(16),
+  )
+  .map_err(store_diag)?;
+  txn.note_table_write(old_store.meta().phys_table_id, key);
+  txn.put(key, &new_raw).map_err(store_diag)?;
+  let before_byte = u64::try_from(key.len().saturating_add(old_len)).unwrap_or(u64::MAX);
+  let after_byte = u64::try_from(key.len().saturating_add(new_raw.len())).unwrap_or(u64::MAX);
+  let delta = i64::try_from(after_byte)
+    .unwrap_or(i64::MAX)
+    .saturating_sub(i64::try_from(before_byte).unwrap_or(i64::MAX));
+  txn.record_usage(RawUsageDelta {
+    storage_byte_delta: delta,
+    write_row_cnt: 1,
+    write_byte: after_byte,
+    ..RawUsageDelta::default()
+  });
   Ok(())
 }
 
@@ -352,10 +418,23 @@ async fn validate_rewrite_rows<B: KvStore + Clone + 'static>(
   store: &TableStore,
   check: &RewriteCheck<'_>,
 ) -> PgResult<()> {
+  let _ = validate_rewrite_rows_ext(txn, store, check, None).await?;
+  Ok(())
+}
+
+/// Scans every row through the pre-ALTER descriptor, validates constraints and
+/// encoding compatibility, and rewrites dense rows whose fixed width widened.
+async fn validate_rewrite_rows_ext<B: KvStore + Clone + 'static>(
+  txn: &mut SqlTxn<B>,
+  store: &TableStore,
+  check: &RewriteCheck<'_>,
+  dense_target: Option<&DenseRewriteTarget<'_>>,
+) -> PgResult<usize> {
   let col_id = check.target.col_id;
   let row_prefix = store.row_prefix();
   let mut cursor: Option<Vec<u8>> = None;
   let keyspace_id = txn.keyspace_id();
+  let mut rewritten = 0_usize;
   loop {
     let page = store
       .scan_raw_dir(txn, (cursor.as_deref(), None), VALIDATE_SCAN_PAGE, false)
@@ -390,10 +469,15 @@ async fn validate_rewrite_rows<B: KvStore + Clone + 'static>(
         if check.check_not_null {
           return Err(not_null_diag(check.table_name, check.target.name.as_str()));
         }
-        continue;
-      }
-      if check.check_type {
+      } else if check.check_type {
         validate_typmod_narrowing(check.old_col, check.target, &value)?;
+      }
+      if let Some(target) = dense_target
+        && RowV2::is_dense_frame(raw)
+        && prepared.has_col(col_id).map_err(store_diag)?
+      {
+        rewrite_dense_row(txn, store, target, &prepared, key, raw.len(), keyspace_id)?;
+        rewritten = rewritten.saturating_add(1);
       }
     }
     if short {
@@ -409,7 +493,7 @@ async fn validate_rewrite_rows<B: KvStore + Clone + 'static>(
     next.push(0);
     cursor = Some(next);
   }
-  Ok(())
+  Ok(rewritten)
 }
 
 /// Validates every stored row before a `SET NOT NULL` or type rewrite.
@@ -418,11 +502,14 @@ async fn validate_rewrite_rows<B: KvStore + Clone + 'static>(
 /// decoded with the type it was written under. A null value rejects
 /// `SET NOT NULL` with `23502`; a type change whose Row v2 payload or index key
 /// encoding differs rejects with `0A000` before the descriptor is published.
+/// Widening a fixed-width dense column (`int4 -> int8`, `float4 -> float8`)
+/// rewrites stored dense frames that physically contain the column.
 pub(super) async fn exec_validate_column_rewrite<B: KvStore + Clone + 'static>(
   req: ColumnRewriteReq<'_, '_, B>,
 ) -> PgResult<()> {
   let ColumnRewriteReq {
     engine,
+    auth,
     bridge,
     scan_meta,
     old_col,
@@ -435,24 +522,51 @@ pub(super) async fn exec_validate_column_rewrite<B: KvStore + Clone + 'static>(
     return Ok(());
   }
   let store = TableStore::new(scan_meta.clone(), handle_col(scan_meta)).map_err(store_diag)?;
-  let rewrite_required = check_type && type_change_needs_rewrite(old_col, target);
+  let encoding_rewrite = check_type && encoding_or_narrowing_rewrite(old_col, target);
+  let dense_rewrite = check_type && dense_width_rewrite(old_col, target);
   let dependent_storage =
-    rewrite_required && column_has_dependent_storage(scan_meta, target.col_id);
+    encoding_rewrite && column_has_dependent_storage(scan_meta, target.col_id);
+  let dense_target = if dense_rewrite {
+    let mut next_meta = scan_meta.clone();
+    if let Some(col) = next_meta
+      .column_li
+      .iter_mut()
+      .find(|col| col.col_id == target.col_id)
+    {
+      *col = target.clone();
+    }
+    let next_store = TableStore::new(next_meta, handle_col(scan_meta)).map_err(store_diag)?;
+    let full_proj = next_store.full_projection();
+    Some(DenseRewriteTarget {
+      store: next_store,
+      full_proj,
+      target_col: target,
+    })
+  } else {
+    None
+  };
   let check = RewriteCheck {
     old_col,
     target,
     table_name: scan_meta.name.as_str(),
     check_not_null,
     check_type,
-    rewrite_required,
+    rewrite_required: encoding_rewrite,
     dependent_storage,
   };
   if let Some(bridge) = bridge {
     let mut txn = bridge.txn.lock().await;
-    validate_rewrite_rows(&mut txn, &store, &check).await?;
+    let _ = validate_rewrite_rows_ext(&mut txn, &store, &check, dense_target.as_ref()).await?;
   } else {
     let mut txn = engine.begin_aux_txn(budget).await.map_err(engine_diag)?;
-    validate_rewrite_rows(&mut txn, &store, &check).await?;
+    let rewritten =
+      validate_rewrite_rows_ext(&mut txn, &store, &check, dense_target.as_ref()).await?;
+    if rewritten > 0 {
+      let outcome = txn.commit().await.map_err(store_diag)?;
+      engine.record_txn_usage(&outcome.usage, auth, outcome.commit_ts);
+    } else {
+      let _ = txn.rollback().await;
+    }
   }
   Ok(())
 }

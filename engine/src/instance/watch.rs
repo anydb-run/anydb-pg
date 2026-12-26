@@ -243,6 +243,14 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
   /// event; the mark is flushed before the next publication or Infra tick, so
   /// the slow core observes the full invalidation as soon as it recovers.
   pub(super) fn publish_key(&mut self, key: InvalidationKey, commit_ts: Tso) -> usize {
+    // Non-PG engine revocations carry only org-cache invalidation semantics in
+    // PostgreSQL; folding them to `Org` avoids spurious ring backpressure blocks.
+    let key = match key {
+      InvalidationKey::OrgRevoked { org_id, engine } if engine != EngineId::PG => {
+        InvalidationKey::Org { org_id }
+      }
+      other => other,
+    };
     let mut queued = self.flush_dirty();
     let event = WatchEvent {
       payload: WatchPayload::Invalidation(key),
