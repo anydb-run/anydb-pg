@@ -618,6 +618,8 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let mut host_owned = host.clone();
     let func_owned = func.clone();
     let arg_owned = arg_li.to_vec();
+    // Single heap boundary required by `RoutineTrampoline::run_boxed` (`Pin<Box<dyn Future>>`
+    // up to 256 nested frames); `cold_pin` keeps the unboxed temporary off the debug frame.
     trampoline
       .run_boxed(cold_pin(move || async move {
         invoke_async(&func_owned, &mut host_owned, &arg_owned, cfg).await
@@ -636,6 +638,8 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let func = compile_do_block(src).map_err(|err| Tier2Error::message(err.to_string()))?;
     let trampoline = host.trampoline.clone();
     let mut host_owned = host.clone();
+    // Single heap boundary required by `RoutineTrampoline::run_boxed` (`Pin<Box<dyn Future>>`
+    // up to 256 nested frames); `cold_pin` keeps the unboxed temporary off the debug frame.
     trampoline
       .run_boxed(cold_pin(move || async move {
         invoke_async(&func, &mut host_owned, &[], cfg).await

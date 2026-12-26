@@ -167,6 +167,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     }
     let owned = self.owned_bridge();
     let trampoline = self.trampoline.clone();
+    // Single heap boundary required by `RoutineTrampoline::run_boxed` (`Pin<Box<dyn Future>>`
+    // up to 256 nested frames); `cold_pin` keeps the unboxed temporary off the debug frame.
     trampoline
       .run_boxed(cold_pin(move || async move {
         let ctx = owned.as_bridge();
@@ -283,6 +285,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   async fn execute_set_constraints(&self, sql: String) -> PlResult<SqlOutcome> {
     let mut host = self.clone();
     let trampoline = self.trampoline.clone();
+    // Single heap boundary required by `RoutineTrampoline::run_boxed` (`Pin<Box<dyn Future>>`
+    // up to 256 nested frames); `cold_pin` keeps the unboxed temporary off the debug frame.
     trampoline
       .run_boxed(cold_pin(move || async move {
         let engine = Rc::clone(&host.engine);
@@ -323,6 +327,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     let in_subtxn = !host.savepoint_li.borrow().is_empty();
     let owned = self.owned_bridge();
     let trampoline = self.trampoline.clone();
+    // Single heap boundary required by `RoutineTrampoline::run_boxed` (`Pin<Box<dyn Future>>`
+    // up to 256 nested frames); `cold_pin` keeps the unboxed temporary off the debug frame.
     trampoline
       .run_boxed(cold_pin(move || async move {
         let ctx = owned.as_bridge();
@@ -421,6 +427,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     }
     let host = self.clone();
     let trampoline = self.trampoline.clone();
+    // Single heap boundary required by `RoutineTrampoline::run_boxed` (`Pin<Box<dyn Future>>`
+    // up to 256 nested frames); `cold_pin` keeps the unboxed temporary off the debug frame.
     trampoline
       .run_boxed(cold_pin(move || async move {
         // The stream pre-runs data-modifying CTEs before compiling the query, so

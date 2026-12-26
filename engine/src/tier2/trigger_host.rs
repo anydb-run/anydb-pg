@@ -338,6 +338,8 @@ impl<B: KvStore + Clone + 'static> TriggerHost for TriggerHostImpl<'_, B> {
     let mut host_owned = guard.host().clone();
     let old_rec = row.old.map(|img| row_image_to_record(self.meta, img));
     let new_rec = row.new.map(|img| row_image_to_record(self.meta, img));
+    // Single heap boundary required by `RoutineTrampoline::run_boxed` (`Pin<Box<dyn Future>>`
+    // up to 256 nested frames); `cold_pin` keeps the unboxed temporary off the debug frame.
     let outcome = trampoline
       .run_boxed(cold_pin(move || async move {
         invoke_trigger_async(&func, &mut host_owned, &ctx, old_rec, new_rec, cfg).await
@@ -395,6 +397,8 @@ impl<B: KvStore + Clone + 'static> TriggerHost for TriggerHostImpl<'_, B> {
     .await?;
     let trampoline = guard.host().trampoline.clone();
     let mut host_owned = guard.host().clone();
+    // Single heap boundary required by `RoutineTrampoline::run_boxed` (`Pin<Box<dyn Future>>`
+    // up to 256 nested frames); `cold_pin` keeps the unboxed temporary off the debug frame.
     let result = trampoline
       .run_boxed(cold_pin(move || async move {
         invoke_trigger_async(&func, &mut host_owned, &ctx, None, None, cfg).await

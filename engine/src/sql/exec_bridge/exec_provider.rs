@@ -635,7 +635,7 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
   fn refill_sequence(&self) -> impl Future<Output = anydb_exec::Result<()>> {
     let refill = &self.sequence_refill;
     async move {
-      anydb_base::cold_pin(|| refill.refill())
+      anydb_base::cold_stack(refill.refill())
         .await
         .map_err(to_exec_error)
     }

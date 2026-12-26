@@ -4,7 +4,7 @@
 //! cursor and family-specific paging. This module only binds the embed
 //! context, the GIN host and the parent/child descriptor fan-out.
 
-use anydb_base::{DatabaseId, RawUsageDelta, cold_pin};
+use anydb_base::{DatabaseId, RawUsageDelta, cold_stack};
 use anydb_cdc::SafePointRegistration;
 use anydb_ddl::{DdlExecutor, LocalWatermarkSource, SafePointReq};
 use anydb_spi_kv::KvStore;
@@ -184,35 +184,33 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
         } else {
           None
         };
-        let report = cold_pin(|| {
-          build_one(BuildReq {
-            engine,
-            auth,
-            executor: executor.as_ref(),
-            gin_alloc: gin_alloc.as_ref(),
-            call,
-            meta: target_meta,
-            index: target_idx,
-            // Postings and graph rows of a partitioned family are rooted at the
-            // parent physical table, so every leaf build shares that key space.
-            hnsw_target: is_hnsw.then_some(HnswBuildTarget {
-              phys_table_id: table_meta.phys_table_id,
-            }),
-            gin_cfg: EmbedGinCfg {
-              phys_table_id: table_meta.phys_table_id,
-              index_id,
-              tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
-              expression: gin_expression,
-              org_id: auth.tenant_id.get(),
-              db_id: auth.db_id.get(),
-              registrable: is_gin && gin_registrable,
-              col_id: gin_col_id,
-              now_ms: gin_now_ms,
-              owner: Some(auth.principal_id.get()),
-            },
-            is_gin,
-          })
-        })
+        let report = cold_stack(build_one(BuildReq {
+          engine,
+          auth,
+          executor: executor.as_ref(),
+          gin_alloc: gin_alloc.as_ref(),
+          call,
+          meta: target_meta,
+          index: target_idx,
+          // Postings and graph rows of a partitioned family are rooted at the
+          // parent physical table, so every leaf build shares that key space.
+          hnsw_target: is_hnsw.then_some(HnswBuildTarget {
+            phys_table_id: table_meta.phys_table_id,
+          }),
+          gin_cfg: EmbedGinCfg {
+            phys_table_id: table_meta.phys_table_id,
+            index_id,
+            tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
+            expression: gin_expression,
+            org_id: auth.tenant_id.get(),
+            db_id: auth.db_id.get(),
+            registrable: is_gin && gin_registrable,
+            col_id: gin_col_id,
+            now_ms: gin_now_ms,
+            owner: Some(auth.principal_id.get()),
+          },
+          is_gin,
+        }))
         .await?;
         engine.record_index_backfill_storage_usage(auth, report.commit_ts, report.backfilled_byte);
         built_children.push(report.meta);
@@ -305,33 +303,31 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
   } else {
     None
   };
-  let report = cold_pin(|| {
-    build_one(BuildReq {
-      engine,
-      auth,
-      executor: executor.as_ref(),
-      gin_alloc: gin_alloc.as_ref(),
-      call,
-      meta: table_meta,
-      index: new_index.clone(),
-      hnsw_target: is_hnsw.then_some(HnswBuildTarget {
-        phys_table_id: table_meta.phys_table_id,
-      }),
-      gin_cfg: EmbedGinCfg {
-        phys_table_id: table_meta.phys_table_id,
-        index_id,
-        tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
-        expression: gin_expression,
-        org_id: auth.tenant_id.get(),
-        db_id: auth.db_id.get(),
-        registrable: is_gin && gin_registrable,
-        col_id: gin_col_id,
-        now_ms: gin_now_ms,
-        owner: Some(auth.principal_id.get()),
-      },
-      is_gin,
-    })
-  })
+  let report = cold_stack(build_one(BuildReq {
+    engine,
+    auth,
+    executor: executor.as_ref(),
+    gin_alloc: gin_alloc.as_ref(),
+    call,
+    meta: table_meta,
+    index: new_index.clone(),
+    hnsw_target: is_hnsw.then_some(HnswBuildTarget {
+      phys_table_id: table_meta.phys_table_id,
+    }),
+    gin_cfg: EmbedGinCfg {
+      phys_table_id: table_meta.phys_table_id,
+      index_id,
+      tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
+      expression: gin_expression,
+      org_id: auth.tenant_id.get(),
+      db_id: auth.db_id.get(),
+      registrable: is_gin && gin_registrable,
+      col_id: gin_col_id,
+      now_ms: gin_now_ms,
+      owner: Some(auth.principal_id.get()),
+    },
+    is_gin,
+  }))
   .await?;
   engine.record_index_backfill_storage_usage(auth, report.commit_ts, report.backfilled_byte);
   if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
@@ -466,48 +462,42 @@ async fn build_one<B: KvStore + Clone + 'static, W: LocalWatermarkSource>(
     })?;
     let mut host = EmbedGinHost::new(engine, gin_cfg, alloc)
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-    cold_pin(|| {
-      executor.create_index_with_gin(
-        meta,
-        index,
-        handle_col(meta),
-        1_024,
-        SafePointReq {
-          safe_point,
-          req: IndexBuildReq {
-            call,
-            gin: &mut host,
-          },
+    cold_stack(executor.create_index_with_gin(
+      meta,
+      index,
+      handle_col(meta),
+      1_024,
+      SafePointReq {
+        safe_point,
+        req: IndexBuildReq {
+          call,
+          gin: &mut host,
         },
-      )
-    })
+      },
+    ))
     .await
   } else if let Some(target) = hnsw_target {
-    cold_pin(|| {
-      executor.create_index_hnsw_observed(
-        meta,
-        index,
-        SafePointReq {
-          safe_point,
-          req: HnswBuildCall { call, target },
-        },
-        &usage_log,
-      )
-    })
+    cold_stack(executor.create_index_hnsw_observed(
+      meta,
+      index,
+      SafePointReq {
+        safe_point,
+        req: HnswBuildCall { call, target },
+      },
+      &usage_log,
+    ))
     .await
   } else {
-    cold_pin(|| {
-      executor.create_index(
-        meta,
-        index,
-        handle_col(meta),
-        1_024,
-        SafePointReq {
-          safe_point,
-          req: call,
-        },
-      )
-    })
+    cold_stack(executor.create_index(
+      meta,
+      index,
+      handle_col(meta),
+      1_024,
+      SafePointReq {
+        safe_point,
+        req: call,
+      },
+    ))
     .await
   };
   if let Err(rel_err) = safe_point

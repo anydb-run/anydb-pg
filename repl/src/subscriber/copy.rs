@@ -4,6 +4,8 @@
 //! and retain consumed-byte cursors so records split across chunks are scanned
 //! once.
 
+use core::mem::take;
+
 use pg_copy_wire::{BinaryReader, TextCopyDecoder, TextCopyOpt, TextRowBuf};
 
 use crate::{
@@ -11,6 +13,69 @@ use crate::{
   source::REPL_INBOUND_SOURCE,
   subscriber::decode::{InboundRelation, InboundRow, InboundSink},
 };
+
+/// Maximum capacity retained by one pooled column buffer between rows.
+const MAX_POOLED_CELL_CAP: usize = 64 * 1024;
+
+/// Reusable row scratch avoiding per-row `InboundRow`, `binary_li`, and cell `Vec` allocations.
+struct CopyRowBuf {
+  row: InboundRow,
+  cell_pool: Vec<Vec<u8>>,
+  binary: bool,
+}
+
+impl CopyRowBuf {
+  const fn new(binary: bool) -> Self {
+    Self {
+      row: InboundRow {
+        value_li: Vec::new(),
+        binary_li: Vec::new(),
+      },
+      cell_pool: Vec::new(),
+      binary,
+    }
+  }
+
+  fn fill<'a, I>(&mut self, expected_col_cnt: usize, cols: I)
+  where
+    I: Iterator<Item = Option<&'a [u8]>>,
+  {
+    if self.row.binary_li.len() != expected_col_cnt {
+      self.row.binary_li.resize(expected_col_cnt, self.binary);
+      self.row.binary_li.fill(self.binary);
+    }
+    for (slot, pool) in self.row.value_li.iter_mut().zip(self.cell_pool.iter_mut()) {
+      if let Some(mut cell) = slot.take()
+        && cell.capacity() <= MAX_POOLED_CELL_CAP
+      {
+        cell.clear();
+        *pool = cell;
+      }
+    }
+    if self.row.value_li.len() != expected_col_cnt {
+      self.row.value_li.resize(expected_col_cnt, None);
+    }
+    if self.cell_pool.len() != expected_col_cnt {
+      self.cell_pool.resize_with(expected_col_cnt, Vec::new);
+    }
+    for ((slot, pool), col) in self
+      .row
+      .value_li
+      .iter_mut()
+      .zip(self.cell_pool.iter_mut())
+      .zip(cols)
+    {
+      if let Some(bytes) = col {
+        let mut cell = take(pool);
+        cell.clear();
+        cell.extend_from_slice(bytes);
+        *slot = Some(cell);
+      } else {
+        *slot = None;
+      }
+    }
+  }
+}
 
 /// Maximum rows in one initial-`COPY` TiKV transaction.
 pub(crate) const COPY_TXN_ROW_MAX: u64 = 10_000;
@@ -59,6 +124,7 @@ impl CopyBatch {
 /// Incremental binary `COPY` parser backed by [`BinaryReader`].
 pub(crate) struct BinaryCopyParser {
   reader: BinaryReader,
+  row_buf: CopyRowBuf,
   trailing_after_eof: bool,
 }
 
@@ -67,6 +133,7 @@ impl BinaryCopyParser {
   pub(crate) const fn new() -> Self {
     Self {
       reader: BinaryReader::new(),
+      row_buf: CopyRowBuf::new(true),
       trailing_after_eof: false,
     }
   }
@@ -111,11 +178,8 @@ impl BinaryCopyParser {
         break;
       }
       let row_bytes = self.reader.consumed().saturating_sub(row_start);
-      let row = InboundRow {
-        value_li: col_li.iter().map(|col| col.map(<[u8]>::to_vec)).collect(),
-        binary_li: vec![true; expected_col_cnt],
-      };
-      sink.insert(relation, &row).await?;
+      self.row_buf.fill(expected_col_cnt, col_li.iter().copied());
+      sink.insert(relation, &self.row_buf.row).await?;
       // Account the wire bytes of this row instead of a fixed estimate, so a
       // batch of very large binary values rotates at the real size bound.
       batch.account(sink, row_bytes).await?;
@@ -140,6 +204,8 @@ impl BinaryCopyParser {
 /// Incremental text `COPY` parser backed by [`TextCopyDecoder`].
 pub(crate) struct TextCopyParser {
   decoder: TextCopyDecoder,
+  text_row: TextRowBuf,
+  row_buf: CopyRowBuf,
 }
 
 impl TextCopyParser {
@@ -147,6 +213,8 @@ impl TextCopyParser {
   pub(crate) fn new() -> Self {
     Self {
       decoder: TextCopyDecoder::new(TextCopyOpt::text()),
+      text_row: TextRowBuf::new(),
+      row_buf: CopyRowBuf::new(false),
     }
   }
 
@@ -161,19 +229,18 @@ impl TextCopyParser {
     batch: &mut CopyBatch,
   ) -> Result<u64> {
     let mut applied = 0_u64;
-    let mut row_buf = TextRowBuf::new();
     while !self.decoder.ended() {
       let before = self.decoder.consumed();
       let got = self
         .decoder
-        .next_record_buf_into(buf, &mut row_buf)
+        .next_record_buf_into(buf, &mut self.text_row)
         .map_err(|err| Error::Protocol(err.to_string()))?;
       if !got {
         break;
       }
       let line_len = self.decoder.consumed().saturating_sub(before);
-      let row = build_text_row(&row_buf, expected_col_cnt)?;
-      sink.insert(relation, &row).await?;
+      fill_text_row(&mut self.row_buf, &self.text_row, expected_col_cnt)?;
+      sink.insert(relation, &self.row_buf.row).await?;
       batch.account(sink, line_len).await?;
       applied += 1;
     }
@@ -196,19 +263,18 @@ impl TextCopyParser {
       return Ok(0);
     }
     let mut applied = 0_u64;
-    let mut row_buf = TextRowBuf::new();
     while !self.decoder.ended() {
       let before = self.decoder.consumed();
       let got = self
         .decoder
-        .next_record_final_buf_into(buf, &mut row_buf)
+        .next_record_final_buf_into(buf, &mut self.text_row)
         .map_err(|err| Error::Protocol(err.to_string()))?;
       if !got {
         break;
       }
       let line_len = self.decoder.consumed().saturating_sub(before);
-      let row = build_text_row(&row_buf, expected_col_cnt)?;
-      sink.insert(relation, &row).await?;
+      fill_text_row(&mut self.row_buf, &self.text_row, expected_col_cnt)?;
+      sink.insert(relation, &self.row_buf.row).await?;
       batch.account(sink, line_len).await?;
       applied += 1;
     }
@@ -217,15 +283,14 @@ impl TextCopyParser {
   }
 }
 
-fn build_text_row(row_buf: &TextRowBuf, expected_col_cnt: usize) -> Result<InboundRow> {
+fn fill_text_row(
+  dst: &mut CopyRowBuf,
+  row_buf: &TextRowBuf,
+  expected_col_cnt: usize,
+) -> Result<()> {
   if row_buf.len() != expected_col_cnt {
     return Err(Error::Protocol("text COPY field count mismatch".into()));
   }
-  Ok(InboundRow {
-    value_li: row_buf
-      .iter()
-      .map(|field| field.map(<[u8]>::to_vec))
-      .collect(),
-    binary_li: vec![false; expected_col_cnt],
-  })
+  dst.fill(expected_col_cnt, row_buf.iter());
+  Ok(())
 }
