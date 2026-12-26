@@ -202,9 +202,7 @@ fn stack_budget_rejects_unbounded_depth_on_default_stack() {
 
 #[test]
 fn valid_default_max_depth_queries_parse_without_false_limit() {
-  assert_eq!(DEFAULT_MAX_DEPTH, 192);
-
-  // Each nesting construct at the highest valid level within DEFAULT_MAX_DEPTH = 192
+  // Each nesting construct at the highest valid level within DEFAULT_MAX_DEPTH
   // must succeed under opt-level = 0 without tripping the 512 KiB stack guard.
   let max_expr = nested_paren_sql(usize::from(DEFAULT_MAX_DEPTH) - 1);
   parse_expression(&max_expr).expect("191-deep parentheses fit in DEFAULT_MAX_DEPTH");

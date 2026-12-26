@@ -368,7 +368,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
   pub fn compact_usage(&mut self) -> u64 {
     self.engine.flush_local_usage();
     let folded = self.usage_collector.drain_limit(usize::MAX);
-    u64::try_from(folded).map_or(u64::MAX, |v| v)
+    u64::try_from(folded).unwrap_or(u64::MAX)
   }
 
   /// KV-backed usage store of this instance.
@@ -393,7 +393,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
     let abort = self.usage_abort.token();
     let cnt = self
       .usage_collector
-      .flush(&self.usage_store, usage_flush_budget(), &abort)
+      .flush(&self.usage_store, usage_flush_budget_for(force), &abort)
       .await?;
     Ok(cnt)
   }
@@ -477,7 +477,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
     sent = sent.saturating_add(pumped);
     self.invalidation_cnt = self
       .invalidation_cnt
-      .saturating_add(u64::try_from(pumped).map_or(u64::MAX, |v| v));
+      .saturating_add(u64::try_from(pumped).unwrap_or(u64::MAX));
     self.flush_usage_store(false).await?;
     // Worker requests are drained on every tick so a producer never blocks on a
     // full ring; queued GC work is folded into the periodic lease renewal below.

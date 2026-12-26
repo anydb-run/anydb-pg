@@ -58,13 +58,10 @@ fn overlay_round_trips_through_the_shared_codec() {
   let (back_guc, back_prep) = decode_overlay(&payload[8..]).expect("round trip");
   assert_eq!(back_guc.as_deref(), Some(&guc));
   assert_eq!(back_prep.as_deref(), Some(&prep));
-}
 
-#[test]
-fn empty_sections_round_trip_as_none() {
-  let payload = encode_overlay(1, None, None).expect("header only");
-  let (guc, prep) = decode_overlay(&payload[8..]).expect("round trip");
-  assert!(guc.is_none() && prep.is_none());
+  let empty_payload = encode_overlay(1, None, None).expect("header only");
+  let (empty_guc, empty_prep) = decode_overlay(&empty_payload[8..]).expect("round trip");
+  assert!(empty_guc.is_none() && empty_prep.is_none());
 }
 
 #[test]

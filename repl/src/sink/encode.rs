@@ -60,8 +60,8 @@ impl<B: ReplBackend + 'static> ReplSinkSpi for PgReplSink<B> {
   where
     B: 'a;
 
-  async fn encode_batch<'a, 'b>(
-    &'a mut self,
+  async fn encode_batch<'b>(
+    &mut self,
     batch: &'b LogicalBatch<'b>,
   ) -> CdcResult<Option<Vec<Vec<u8>>>> {
     self

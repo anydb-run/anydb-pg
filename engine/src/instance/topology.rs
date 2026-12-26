@@ -49,6 +49,8 @@ pub(crate) const CONTROL_RING_CAP: usize = 256;
 pub(crate) const USAGE_RING_CAP: usize = 65_536;
 /// Bounded deadline granted to one usage flush pass.
 const USAGE_FLUSH_TIMEOUT_MS: u64 = 5_000;
+/// Extended deadline granted to final graceful-shutdown usage persistence.
+const USAGE_SHUTDOWN_FLUSH_TIMEOUT_MS: u64 = 20_000;
 
 /// Builds a bounded statement budget for one usage flush round.
 pub(crate) fn usage_flush_budget() -> TimeoutBudget {
@@ -57,6 +59,24 @@ pub(crate) fn usage_flush_budget() -> TimeoutBudget {
     None,
     None,
   )
+}
+
+/// Builds a bounded statement budget for graceful-shutdown usage persistence.
+pub(crate) fn usage_shutdown_flush_budget() -> TimeoutBudget {
+  TimeoutBudget::new(
+    Some(Instant::now() + Duration::from_millis(USAGE_SHUTDOWN_FLUSH_TIMEOUT_MS)),
+    None,
+    None,
+  )
+}
+
+/// Builds a periodic or graceful-shutdown usage flush budget according to `shutdown`.
+pub(crate) fn usage_flush_budget_for(shutdown: bool) -> TimeoutBudget {
+  if shutdown {
+    usage_shutdown_flush_budget()
+  } else {
+    usage_flush_budget()
+  }
 }
 
 /// Worker invalidation endpoint owned by one SQL core.

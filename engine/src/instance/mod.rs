@@ -44,7 +44,9 @@ use infra::{CoreClient, CoreSnapshotState};
 pub use session::{
   BindParam, SessionHandle, TypedQueryOutcome, decode_pg_bytea_text, own_output, own_typed_output,
 };
-use topology::{CONTROL_RING_CAP, MESH_RING_CAP, USAGE_RING_CAP, usage_flush_budget};
+use topology::{
+  CONTROL_RING_CAP, MESH_RING_CAP, USAGE_RING_CAP, usage_flush_budget, usage_flush_budget_for,
+};
 pub use topology::{
   InvalidationRx, resolve_topology_plan, run_topology_unpinned_with_boot,
   run_topology_unpinned_with_boot_io, run_topology_with_boot, run_topology_with_resolved,

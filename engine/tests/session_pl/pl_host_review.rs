@@ -1,6 +1,6 @@
 //! Regression tests for PL/pgSQL transaction control, host effects, DO recovery, and trigger SQLSTATE.
 
-use std::error;
+use std::{error, thread::Builder};
 
 use anydb_pg_engine::AnyDbConfig;
 use anydb_pg_proto::PgResult;
@@ -336,7 +336,7 @@ fn ar73_02_cold_stack_layout_and_2mib_stack_trigger_pl_roundtrip() -> TestResult
     size_of::<Ready<u64>>()
   );
 
-  let handle = std::thread::Builder::new()
+  let handle = Builder::new()
     .name(String::from("ar73_02_2mib"))
     .stack_size(2 * 1024 * 1024)
     .spawn(|| -> Result<(), String> {
@@ -392,9 +392,8 @@ fn ar73_02_cold_stack_layout_and_2mib_stack_trigger_pl_roundtrip() -> TestResult
         {
           return Err(format!("unexpected trigger audit sum: {:?}", out.row_li));
         }
-        Ok(())
-      })
-      .map_err(|err| err.to_string())??;
+        Ok::<(), String>(())
+      })?;
       Ok(())
     })?;
   match handle.join() {

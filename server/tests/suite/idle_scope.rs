@@ -7,8 +7,13 @@ use anydb_base::{AuthCredential, OrgId};
 use anydb_net::Shutdown;
 use anydb_pg_proto::{AuthLookup, FeMessage, ServerSecret};
 use anydb_pg_server::{IdlePoolGroup, Server};
-use anydb_spi_tenant::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity, TenantResult};
-use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
+use anydb_spi_tenant::{
+  AuthSession, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity, TenantGate,
+  TenantResult,
+};
+use anydb_spi_type::{
+  DatabaseId as SpiDatabaseId, DeadlineMs, EngineId, PrincipalId, ResourceId, TenantId,
+};
 use hio_exec::sleep;
 use hio_sync::AbortToken;
 use support::{
@@ -30,10 +35,25 @@ struct MultiTenantAuth {
 impl EngineAuthSpi for MultiTenantAuth {
   type Lookup = AuthLookup;
 
+  fn check_gate(&self, _tenant_id: TenantId) -> TenantGate {
+    TenantGate::default()
+  }
+
+  async fn authorize(
+    &self,
+    _session: &AuthSession,
+    _resource_id: ResourceId,
+    _cap: CapMask,
+    _deadline: Option<DeadlineMs>,
+    _abort: &AbortToken,
+  ) -> TenantResult<bool> {
+    Ok(true)
+  }
+
   async fn resolve_auth(
     &self,
     req: &EngineLoginReq<'_>,
-    _deadline: Option<anydb_spi_type::DeadlineMs>,
+    _deadline: Option<DeadlineMs>,
     _abort: &AbortToken,
   ) -> TenantResult<Self::Lookup> {
     let org_name = req.resolve().tenant_name.unwrap_or("acme");
@@ -70,7 +90,7 @@ impl EngineAuthSpi for MultiTenantAuth {
   async fn acquire_conn_lease(
     &self,
     lookup: &Self::Lookup,
-    _deadline: Option<anydb_spi_type::DeadlineMs>,
+    _deadline: Option<DeadlineMs>,
     _abort: &AbortToken,
   ) -> TenantResult<ConnLease> {
     let next = self.seq.get() + 1;

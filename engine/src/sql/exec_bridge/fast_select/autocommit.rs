@@ -301,6 +301,7 @@ fn decode_filter_encode_one(
 ) -> PgResult<usize> {
   if ctx.from_pk
     && fast.pred_covered_by_pk
+    && RowV2::is_dense_frame(raw)
     && let Some(direct) = &fast.direct_flat
     && direct.out_slot_li.len() == out.col_ty_li.len()
   {

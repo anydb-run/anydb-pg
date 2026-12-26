@@ -7,7 +7,7 @@ use anydb_rel_sys::{
   TenantRow, TenantRowKey,
 };
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{RelKey, RelStaticTable, RelTxn, ShardKey};
+use anydb_spi_rel::{RelKey, RelRow, RelStaticTable, RelTxn, ShardKey};
 use anydb_spi_tenant::CapMask;
 use anydb_spi_type::{
   DatabaseId as AnydbSpiTypeDatabaseId, Datum, EngineId, IndexId, SchemaId, TenantId,

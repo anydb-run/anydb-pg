@@ -7,9 +7,12 @@ use anydb_base::{AuthCredential, DatabaseId, OrgId, RoleId, TimeoutCeiling};
 use anydb_catalog::DatabaseMeta;
 use anydb_pg_proto::{AuthLookup, ServerSecret};
 use anydb_spi_tenant::{
-  ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity, TenantErr, TenantResult,
+  AuthSession, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity, TenantErr,
+  TenantGate, TenantResult,
 };
-use anydb_spi_type::{DatabaseId as SpiDatabaseId, DeadlineMs, EngineId, PrincipalId, TenantId};
+use anydb_spi_type::{
+  DatabaseId as SpiDatabaseId, DeadlineMs, EngineId, PrincipalId, ResourceId, TenantId,
+};
 use hio_sync::AbortToken;
 
 use super::{DATABASE, ORG, PASSWORD, SALT, USER};
@@ -153,6 +156,24 @@ impl Default for MockAuth {
 
 impl EngineAuthSpi for MockAuth {
   type Lookup = AuthLookup;
+
+  fn check_gate(&self, _tenant_id: TenantId) -> TenantGate {
+    TenantGate {
+      require_tls: self.org.require_tls,
+      ..TenantGate::default()
+    }
+  }
+
+  async fn authorize(
+    &self,
+    _session: &AuthSession,
+    _resource_id: ResourceId,
+    _cap: CapMask,
+    _deadline: Option<DeadlineMs>,
+    _abort: &AbortToken,
+  ) -> TenantResult<bool> {
+    Ok(true)
+  }
 
   async fn resolve_auth(
     &self,

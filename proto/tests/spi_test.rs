@@ -32,7 +32,4 @@ fn replication_scanner_matches_pg19_repl_scanner() {
   assert!(!is_repl_cmd("BASE_BACKUP"));
 }
 
-#[test]
-fn pg_result_stays_pointer_sized() {
-  assert!(size_of::<PgResult<()>>() <= size_of::<usize>());
-}
+const _: () = assert!(size_of::<PgResult<()>>() <= size_of::<usize>());

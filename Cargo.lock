@@ -71,12 +71,14 @@ dependencies = [
  "hio_trait",
  "hipstr",
  "hmac 0.13.0",
+ "icode",
  "ihash",
  "ipnet",
  "itoa",
  "jiff 1.1.1",
  "ordkey",
  "pg_bytea",
+ "sha1",
  "sha2 0.11.3",
  "sonic-rs",
  "thiserror",
@@ -91,14 +93,12 @@ dependencies = [
  "anydb_base",
  "anydb_cdc",
  "anydb_spi_kv",
- "anydb_spi_type",
  "anydb_tuple",
- "crc32c_simd",
  "hio",
  "hio_exec",
  "hio_sync",
  "hipstr",
- "hlc_clock",
+ "icode",
  "ihash",
  "ordkey",
  "strum",
@@ -112,7 +112,6 @@ version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_spi_kv",
- "anydb_spi_sql",
  "anydb_spi_type",
  "hio",
  "hio_chan",
@@ -143,7 +142,6 @@ dependencies = [
  "crc32c_simd",
  "hio",
  "hio_exec",
- "hio_fs",
  "hio_sync",
  "hipstr",
  "hlc_clock",
@@ -153,6 +151,7 @@ dependencies = [
  "loser_tree",
  "ordkey",
  "thiserror",
+ "zerocopy",
 ]
 
 [[package]]
@@ -167,7 +166,6 @@ dependencies = [
  "anydb_plan",
  "anydb_spi_kv",
  "anydb_spi_plugin",
- "anydb_spi_type",
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_store",
@@ -182,7 +180,6 @@ dependencies = [
  "hio_exec",
  "hio_sync",
  "hipstr",
- "hlc_clock",
  "ihash",
  "itoa",
  "jiff 1.1.1",
@@ -214,7 +211,6 @@ dependencies = [
  "fearless_simd",
  "fts_kernel",
  "hio",
- "hio_trait",
  "ipnet",
  "itoa",
  "jiff 1.1.1",
@@ -258,7 +254,6 @@ dependencies = [
  "anydb_sql_ir",
  "ihash",
  "itoa",
- "pg_bytea",
  "thiserror",
  "zmij",
 ]
@@ -274,7 +269,6 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_type",
  "anydb_tuple",
- "hio_exec",
  "hipstr",
  "hlc_clock",
  "icode",
@@ -285,6 +279,7 @@ dependencies = [
  "thiserror",
  "uuid",
  "vec_dist",
+ "zerocopy",
 ]
 
 [[package]]
@@ -324,7 +319,6 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_rel",
  "anydb_spi_type",
- "hlc_clock",
  "ihash",
 ]
 
@@ -354,7 +348,6 @@ dependencies = [
  "hio_slab",
  "hio_sync",
  "hio_trait",
- "hipstr",
  "ihash",
  "log",
  "thiserror",
@@ -378,6 +371,7 @@ dependencies = [
 name = "anydb_pg_abi"
 version = "0.1.3"
 dependencies = [
+ "anydb_base",
  "anydb_plugin_core",
  "anydb_spi_plugin",
  "anydb_spi_type",
@@ -448,7 +442,6 @@ dependencies = [
  "anydb_spi_plugin",
  "anydb_spi_proto",
  "anydb_spi_rel",
- "anydb_spi_sql",
  "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_sql_dialect",
@@ -483,7 +476,6 @@ dependencies = [
  "record_boundary",
  "rel_derive",
  "serde",
- "sonic-rs",
  "thiserror",
  "uuid",
  "wsieve",
@@ -524,11 +516,8 @@ dependencies = [
  "ctor",
  "hipstr",
  "log_init",
- "memchr",
- "pg_bytea",
  "pg_sql_lex",
  "smallvec",
- "strum",
  "thiserror",
 ]
 
@@ -543,6 +532,7 @@ dependencies = [
  "anydb_sql_vm",
  "byte_wild",
  "hio",
+ "hio_exec",
  "hipstr",
  "ihash",
  "pg_bytea",
@@ -592,7 +582,6 @@ dependencies = [
  "anydb_pg_net",
  "anydb_pg_proto",
  "anydb_pg_server",
- "anydb_spi_sql",
  "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_store",
@@ -603,7 +592,6 @@ dependencies = [
  "hio_sync",
  "hipstr",
  "ihash",
- "pg_bytea",
  "pg_copy_wire",
  "smallvec",
  "thiserror",
@@ -669,6 +657,7 @@ dependencies = [
  "anydb_sql_ir",
  "bigdecimal",
  "civil_date",
+ "hio_exec",
  "hio_sync",
  "hipstr",
  "ihash",
@@ -717,8 +706,10 @@ dependencies = [
  "ihash",
  "myers_dist",
  "pbkdf2",
+ "phonetic_code",
  "pwhash",
  "sha2 0.11.3",
+ "unaccent_rule",
  "uuid",
  "zmij",
 ]
@@ -785,7 +776,6 @@ dependencies = [
 name = "anydb_spi_proto"
 version = "0.1.0"
 dependencies = [
- "anydb_spi_rel",
  "anydb_spi_tenant",
  "anydb_spi_type",
  "thiserror",
@@ -797,14 +787,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_kv",
  "anydb_spi_type",
- "thiserror",
-]
-
-[[package]]
-name = "anydb_spi_sql"
-version = "0.1.0"
-dependencies = [
- "anydb_spi_type",
+ "ordkey",
  "thiserror",
 ]
 
@@ -849,6 +832,7 @@ version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_sql_dialect",
+ "hio_exec",
  "hio_sync",
  "hipstr",
  "thiserror",
@@ -889,8 +873,6 @@ dependencies = [
  "anydb_spi_type",
  "anydb_store",
  "hio_sync",
- "hlc_clock",
- "icode",
  "ihash",
  "ordkey",
 ]
@@ -1865,6 +1847,7 @@ version = "0.2.0"
 dependencies = [
  "hio_buf",
  "hio_exec",
+ "hio_sync",
  "hio_trait",
  "thiserror",
 ]
@@ -1999,7 +1982,6 @@ dependencies = [
  "hio_fsblock",
  "hio_linux_sys",
  "hio_posix",
- "hio_queue",
  "hio_slab",
  "hio_trait",
  "libc",
@@ -2667,6 +2649,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "phonetic_code"
+version = "0.1.0"
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3110,6 +3096,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha2"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3350,6 +3347,10 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unaccent_rule"
+version = "0.1.0"
 
 [[package]]
 name = "unicode-bidi"

@@ -368,7 +368,8 @@ async fn send_done(done: &mut DoneTx) {
 }
 
 /// Bounded fallback wait for Infra flush after `stop` has already closed.
-const INFRA_FLUSH_WAIT_TIMEOUT_MS: u64 = USAGE_FLUSH_TIMEOUT_MS * 3 + 2_000;
+const INFRA_FLUSH_WAIT_TIMEOUT_MS: u64 =
+  USAGE_FLUSH_TIMEOUT_MS * 2 + USAGE_SHUTDOWN_FLUSH_TIMEOUT_MS + 2_000;
 
 /// One core boot record paired with its execution outcome.
 type CoreBootOutcome = (CoreBoot, CoreResult<(), String>);

@@ -283,7 +283,7 @@ where
     }
     let usage_wait = collector
       .flush_in(Instant::now(), usage_interval)
-      .map_or(Duration::from_millis(LOCAL_USAGE_FLUSH_INTERVAL_MS), |d| d);
+      .unwrap_or(Duration::from_millis(LOCAL_USAGE_FLUSH_INTERVAL_MS));
     let lease_due = if lease_stamp.ms == 0 {
       now_ms
     } else {
@@ -704,7 +704,7 @@ where
   // already gone.
   finish_node_shutdown(&engine).await;
   let shutdown_res = collector
-    .flush(&usage_store, usage_flush_budget(), &shutdown_tok)
+    .flush(&usage_store, usage_shutdown_flush_budget(), &shutdown_tok)
     .await
     .map_err(|err| format!("infra shutdown usage flush failed: {err}"));
   shutdown_abort.abort();

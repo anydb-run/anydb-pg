@@ -30,6 +30,7 @@ pub(crate) mod usage_snapshot;
 pub(crate) mod util;
 use core::{
   cell::{OnceCell, RefCell},
+  future::Future,
   iter::once,
   mem::take,
   str::from_utf8,
@@ -44,7 +45,7 @@ use std::{borrow::Cow, rc::Rc, time::Instant};
 pub(crate) fn pinned<F, Fut>(make: F) -> hio_exec::ColdStack<Fut>
 where
   F: FnOnce() -> Fut,
-  Fut: core::future::Future,
+  Fut: Future,
 {
   hio_exec::cold_stack(make())
 }

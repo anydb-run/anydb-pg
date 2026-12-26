@@ -399,12 +399,6 @@ features = ["derive"]
 [workspace.dependencies.smallvec]
 version = "1.16.7"
 
-[workspace.dependencies.sonic-rs]
-version = "0.5.12"
-
-[workspace.dependencies.strum]
-version = "0.28.0"
-
 [workspace.dependencies.thiserror]
 version = "2.0.21"
 

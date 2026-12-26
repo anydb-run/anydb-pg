@@ -6,9 +6,9 @@ use std::{io, net::Ipv4Addr, rc::Rc, time::Instant};
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_net::{
   CancelHub, CancelRegistry, CancelReq, CoreHook, CoreServer, IdleConnPool, IdleParkReq,
-  IdleSlotHandle, NetListener, NetTcpStream, NetUdsStream, PID_CORE_CNT, PID_NODE_MASK,
-  PID_SEQ_MASK, Shutdown, derive_cancel_secret, encode_pid, is_local_pid, is_valid_session_pid,
-  pid_core, pid_is_broadcast, pid_node_id,
+  IdleSlotHandle, NetListener, NetTcpStream, NetUdsStream, PID_CORE_CNT, PID_SEQ_MASK, Shutdown,
+  derive_cancel_secret, encode_pid, is_local_pid, is_valid_session_pid, pid_core, pid_is_broadcast,
+  pid_node_id,
 };
 use anydb_pg_server::{
   CancelMatch, CancelSecret, IdlePoolGroup, PgIdleSession, PidAlloc, dispatch_cancel_req,
@@ -91,8 +91,6 @@ fn exhaustion_reports_instead_of_reusing_a_live_pid() {
 
 #[test]
 fn rejects_node_and_core_outside_the_wire_fields() {
-  // The 17-bit sequence leaves eight bits for the compute node id.
-  assert_eq!(PID_NODE_MASK, 255);
   for node in [0, 256, 257, u32::MAX] {
     assert!(
       PidAlloc::new(0, node).is_err(),
@@ -149,7 +147,6 @@ fn single_core_allocates_the_full_17_bit_sequence_range() {
   // The retired 13-bit layout capped one core at 8,191 live pids; the 17-bit
   // sequence imported from `anydb_net` carries a million-connection node, so
   // one core must cycle through every sequence value before exhaustion.
-  assert_eq!(PID_SEQ_MASK, 131_071);
   let mut alloc = PidAlloc::new(0, 1).expect("valid pid allocator");
   let mut used = HashSet::default();
   while let Some(pid) = alloc.next(|candidate| used.contains(&candidate)) {

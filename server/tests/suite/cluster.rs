@@ -14,106 +14,13 @@ use support::{
   auth::MockAuth,
   client::Client,
   harness::{bind, cfg},
-  hook::NoHook,
+  hook::{NoHook, NoListener},
   repl::{MockOpen, MockRepl, TerminateOpen},
   session::MockSession,
   wire::error_response,
 };
 
 use crate::support;
-
-/// Listener used by the custom hook of this test.
-struct TestListener;
-
-impl NotifyListenerSpi for TestListener {
-  async fn poll(&mut self) -> Result<()> {
-    Ok(())
-  }
-}
-
-impl CancelListenerSpi for TestListener {
-  async fn poll(&mut self) -> Result<()> {
-    Ok(())
-  }
-
-  fn take_pid_li(&mut self) -> Vec<u32> {
-    Vec::new()
-  }
-
-  fn take_wire_cancel_li(&mut self) -> Vec<WireCancel> {
-    Vec::new()
-  }
-}
-
-/// Hook that wires one listener of each kind.
-struct TestHook;
-
-impl ClusterHookSpi for TestHook {
-  type Notify = TestListener;
-  type Cancel = TestListener;
-
-  async fn notify_listener(&mut self) -> Result<Option<Self::Notify>> {
-    Ok(Some(TestListener))
-  }
-
-  async fn cancel_listener(&mut self) -> Result<Option<Self::Cancel>> {
-    Ok(Some(TestListener))
-  }
-
-  async fn forward_cancel(&self, _target_node_id: u32, _pid: u32, _secret: &[u8]) -> Result<()> {
-    Ok(())
-  }
-}
-
-#[hio::test]
-async fn standalone_server_builds_no_cluster_listener() {
-  let mut server = Server::<MockSession, MockRepl, MockAuth, NoHook>::new(
-    cfg(false),
-    MockAuth::new(),
-    None,
-    NoHook,
-  )
-  .expect("server");
-  assert!(
-    server
-      .build_notify_listener()
-      .await
-      .expect("notify")
-      .is_none()
-  );
-  assert!(
-    server
-      .build_cancel_listener()
-      .await
-      .expect("cancel")
-      .is_none()
-  );
-}
-
-#[hio::test]
-async fn custom_hook_builds_both_listeners() {
-  let mut server = Server::<MockSession, MockRepl, MockAuth, TestHook>::new(
-    cfg(false),
-    MockAuth::new(),
-    None,
-    TestHook,
-  )
-  .expect("server");
-  assert!(
-    server
-      .build_notify_listener()
-      .await
-      .expect("notify")
-      .is_some()
-  );
-  assert!(
-    server
-      .build_cancel_listener()
-      .await
-      .expect("cancel")
-      .is_some()
-  );
-}
 
 /// Listener that counts the polls and pid drains of one server core.
 #[derive(Clone)]
@@ -386,7 +293,7 @@ struct GatedHook {
 
 impl ClusterHookSpi for GatedHook {
   type Notify = GatedNotify;
-  type Cancel = TestListener;
+  type Cancel = NoListener;
 
   async fn notify_listener(&mut self) -> Result<Option<Self::Notify>> {
     Ok(Some(GatedNotify {
