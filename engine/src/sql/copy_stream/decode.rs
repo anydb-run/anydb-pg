@@ -211,6 +211,14 @@ impl CopyInDecoder {
         self.bin_reader = BinaryReader::new();
         return Err(pg_error(SQLSTATE_BAD_COPY, "truncated binary COPY row"));
       }
+      if !self.bin_reader.is_complete() {
+        self.bin_buf.clear();
+        self.bin_reader = BinaryReader::new();
+        return Err(pg_error(
+          SQLSTATE_BAD_COPY,
+          "unexpected end of binary COPY data",
+        ));
+      }
       return Ok(Vec::new());
     }
     let mut out = Vec::new();

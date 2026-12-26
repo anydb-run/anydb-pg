@@ -4,7 +4,9 @@ use core::{cell::Cell, str::from_utf8};
 use std::{error::Error, rc::Rc};
 
 use anydb_base::{OrgId, SchemaId, TableId, TimeoutBudget, TimeoutCeiling};
-use anydb_catalog::{CatalogInvalidation, MetaKind, MetaObject, TableKey, meta_object_key};
+use anydb_catalog::{
+  CatalogInvalidation, MetaKind, MetaObject, TableKey, meta_object_key, table_id_of,
+};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup, engine::DEFAULT_SCHEMA_ID,
@@ -27,6 +29,7 @@ struct ScanStats {
   in_flight_scans: Cell<usize>,
   max_in_flight_scans: Cell<usize>,
   yield_on_scan: Cell<bool>,
+  cross_table_scan: Cell<bool>,
 }
 
 impl ScanStats {
@@ -34,6 +37,15 @@ impl ScanStats {
     self.scan_cnt.set(0);
     self.in_flight_scans.set(0);
     self.max_in_flight_scans.set(0);
+    self.cross_table_scan.set(false);
+  }
+
+  fn record_range(&self, range: &KeyRange) {
+    let start_tid = table_id_of(&range.start);
+    let end_tid = table_id_of(&range.end);
+    if start_tid.is_none() || start_tid != end_tid {
+      self.cross_table_scan.set(true);
+    }
   }
 }
 
@@ -98,6 +110,7 @@ impl KvTxn for ScanCountTxn {
   }
 
   async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.stats.record_range(range);
     let _guard = InFlightGuard::enter(&self.stats);
     if self.stats.yield_on_scan.get() {
       hio::yield_now().await;
@@ -111,6 +124,7 @@ impl KvTxn for ScanCountTxn {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
+    self.stats.record_range(range);
     let _guard = InFlightGuard::enter(&self.stats);
     if self.stats.yield_on_scan.get() {
       hio::yield_now().await;
@@ -209,6 +223,7 @@ impl KvStore for ScanCountStore {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
+    self.stats.record_range(range);
     let _guard = InFlightGuard::enter(&self.stats);
     if self.stats.yield_on_scan.get() {
       hio::yield_now().await;
@@ -223,6 +238,7 @@ impl KvStore for ScanCountStore {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
+    self.stats.record_range(range);
     let _guard = InFlightGuard::enter(&self.stats);
     if self.stats.yield_on_scan.get() {
       hio::yield_now().await;
@@ -365,7 +381,9 @@ fn sy1_14_cold_load_database_uses_at_most_4_scans_and_zero_lru_payload() -> Test
       .put_raw(&peer_view_key, &peer_obj.encode()?, budget)
       .await?;
 
-    // Cold engine loads the database in a single wave of <= 4 scan RPCs.
+    // Cold engine loads the database in parallel single-table prefix scans
+    // (schema + table + org_acl + 8 MetaKind tables <= 11 scan RPCs) with zero
+    // cross-table range scans.
     let cold_engine = Rc::new(EngineCtx::from_backend_with_wake(
       store.clone(),
       &cfg,
@@ -379,9 +397,13 @@ fn sy1_14_cold_load_database_uses_at_most_4_scans_and_zero_lru_payload() -> Test
 
     assert!(was_cold);
     assert!(
-      store.stats.scan_cnt.get() <= 4,
-      "cold load_database scan count exceeded 4: observed={}",
+      store.stats.scan_cnt.get() <= 11,
+      "cold load_database scan count exceeded 11 (schema + table + org_acl + 8 MetaKind): observed={}",
       store.stats.scan_cnt.get()
+    );
+    assert!(
+      !store.stats.cross_table_scan.get(),
+      "cold load_database issued a cross-table range scan"
     );
     assert!(
       store.stats.max_in_flight_scans.get() >= 4,

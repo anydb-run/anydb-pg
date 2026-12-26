@@ -29,7 +29,7 @@ pub(crate) use self::{
   codec::{encode_policy_payload, encode_table_ext, encode_trigger_payload},
   ext_codec::{
     DecodedExtPayload, GinKindDecoded, HnswKindDecoded, decode_ext_payload, decode_gin_kind_raw,
-    decode_hnsw_kind_raw, encode_gin_kind_raw, encode_hnsw_kind_raw,
+    decode_hnsw_kind_raw, encode_c_func_payload, encode_gin_kind_raw, encode_hnsw_kind_raw,
   },
   load::{load_database, load_schema_point, load_subscription_point_li, load_table_point_li},
   matview::{
@@ -44,7 +44,7 @@ use self::{
     encode_enum_payload, encode_publication_payload, encode_schema_payload, encode_seq_payload,
     encode_subscription_payload, encode_view_payload,
   },
-  ext_codec::{encode_c_func_payload, encode_extension_payload, encode_routine_payload},
+  ext_codec::{encode_extension_payload, encode_routine_payload},
 };
 use crate::{
   Result,

@@ -277,6 +277,35 @@ impl CdcSource for CtrlKvStore {
   }
 }
 
+type CtrlInstance = AnyDbInstance<CtrlKvStore, BurstFeed>;
+
+/// Builds one instance over a controllable mock store and its CDC feed.
+async fn ctrl_instance(
+  cfg: AnyDbConfig,
+) -> Result<(CtrlInstance, TenantReadCtrl, ScopedMemKvStore), Box<dyn error::Error>> {
+  let cluster = MockKvCluster::new();
+  let ks = cluster.register_keyspace(&cfg.keyspace)?;
+  let ctrl = TenantReadCtrl::default();
+  let raw = cluster.scoped(ks.clone());
+  let store = CtrlKvStore {
+    inner: raw.clone(),
+    ctrl: ctrl.clone(),
+  };
+  let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
+  let instance = AnyDbBuilder::new(cfg)
+    .build_with_engine(engine, Tso::ZERO)
+    .await?;
+  Ok((instance, ctrl, raw))
+}
+
+/// Runs one infra tick that must surface a CDC error.
+async fn tick_err(instance: &mut CtrlInstance) -> Result<AnydbError, Box<dyn error::Error>> {
+  match instance.infra_tick().await {
+    Err(err) => Ok(err),
+    Ok(_) => Err("infra tick must surface the tenant CDC fence".into()),
+  }
+}
+
 fn colocated_key(org: u64, table_id: u64, handle: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(19 + handle.len());
   out.push(b's');
@@ -288,37 +317,47 @@ fn colocated_key(org: u64, table_id: u64, handle: &[u8]) -> Vec<u8> {
   out
 }
 
-fn tenant_put_batch(org: u64, ts: Tso) -> CdcChangeBatch {
+fn tenant_row_key(org: u64) -> Vec<u8> {
   let handle = TenantRowKey { tenant_id: org }.to_handle();
+  colocated_key(org, TenantRow::TABLE.get(), &handle)
+}
+
+fn tenant_change(org: u64, val: &[u8], ts: Tso) -> CdcChange {
+  CdcChange::put(tenant_row_key(org), val.to_vec(), Tso::ZERO, ts)
+}
+
+fn tenant_put_batch(org: u64, ts: Tso) -> CdcChangeBatch {
+  tenant_batch([org], b"x", ts)
+}
+
+fn tenant_batch(org_li: impl IntoIterator<Item = u64>, val: &[u8], ts: Tso) -> CdcChangeBatch {
   CdcChangeBatch {
     slot: KeyspaceSlot::Sys,
     resolved_ts: ts,
-    change_li: vec![CdcChange::put(
-      colocated_key(org, TenantRow::TABLE.get(), &handle),
-      vec![b'x'],
-      Tso::ZERO,
-      ts,
-    )],
+    change_li: org_li
+      .into_iter()
+      .map(|org| tenant_change(org, val, ts))
+      .collect(),
   }
+}
+
+fn empty_batch(ts: Tso) -> CdcChangeBatch {
+  CdcChangeBatch {
+    slot: KeyspaceSlot::Sys,
+    resolved_ts: ts,
+    change_li: Vec::new(),
+  }
+}
+
+fn push_batch(batch: CdcChangeBatch) {
+  BATCH_QUEUE.with(|q| q.borrow_mut().push_back(batch));
 }
 
 #[test]
 fn r3l9_03_tenant_cdc_batches_apply_in_strict_fifo_order_despite_async_delay() -> TestResult {
   BATCH_QUEUE.with(|q| q.borrow_mut().clear());
   Runtime::new()?.block_on(async {
-    let cluster = MockKvCluster::new();
-    let cfg = AnyDbConfig::default();
-    let ks = cluster.register_keyspace(&cfg.keyspace)?;
-    let raw_scoped = cluster.scoped(ks.clone());
-    let ctrl = TenantReadCtrl::default();
-    let store = CtrlKvStore {
-      inner: raw_scoped.clone(),
-      ctrl: ctrl.clone(),
-    };
-    let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
-    let mut instance: AnyDbInstance<CtrlKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
-      .build_with_engine(engine, Tso::ZERO)
-      .await?;
+    let (mut instance, ctrl, raw_scoped) = ctrl_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let (org, _db, _role) = engine
       .seed("fifo_t", "fifo_db", "admin", TimeoutCeiling::default())
@@ -333,10 +372,7 @@ fn r3l9_03_tenant_cdc_batches_apply_in_strict_fifo_order_despite_async_delay() -
     let admin_plane = TenantPlane::new(raw_scoped)?;
     admin_plane.set_suspended(TenantId::ROOT, tid, true).await?;
 
-    BATCH_QUEUE.with(|q| {
-      q.borrow_mut()
-        .push_back(tenant_put_batch(tid.get(), Tso::new(100)))
-    });
+    push_batch(tenant_put_batch(tid.get(), Tso::new(100)));
     ctrl.pause_next.set(true);
     instance.infra_tick().await?;
     ctrl.hit_notify.notified().await;
@@ -345,10 +381,7 @@ fn r3l9_03_tenant_cdc_batches_apply_in_strict_fifo_order_despite_async_delay() -
     admin_plane
       .set_suspended(TenantId::ROOT, tid, false)
       .await?;
-    BATCH_QUEUE.with(|q| {
-      q.borrow_mut()
-        .push_back(tenant_put_batch(tid.get(), Tso::new(200)))
-    });
+    push_batch(tenant_put_batch(tid.get(), Tso::new(200)));
     instance.infra_tick().await?;
     for _ in 0..4 {
       yield_now().await;
@@ -385,19 +418,7 @@ fn r3l9_03_tenant_cdc_batches_apply_in_strict_fifo_order_despite_async_delay() -
 fn r3l9_03_tenant_cdc_apply_failure_surfaces_gap_instead_of_swallowing() -> TestResult {
   BATCH_QUEUE.with(|q| q.borrow_mut().clear());
   Runtime::new()?.block_on(async {
-    let cluster = MockKvCluster::new();
-    let cfg = AnyDbConfig::default();
-    let ks = cluster.register_keyspace(&cfg.keyspace)?;
-    let raw_scoped = cluster.scoped(ks.clone());
-    let ctrl = TenantReadCtrl::default();
-    let store = CtrlKvStore {
-      inner: raw_scoped.clone(),
-      ctrl: ctrl.clone(),
-    };
-    let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
-    let mut instance: AnyDbInstance<CtrlKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
-      .build_with_engine(engine, Tso::ZERO)
-      .await?;
+    let (mut instance, ctrl, raw_scoped) = ctrl_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let (org, _db, _role) = engine
       .seed("err_t", "err_db", "admin", TimeoutCeiling::default())
@@ -412,10 +433,7 @@ fn r3l9_03_tenant_cdc_apply_failure_surfaces_gap_instead_of_swallowing() -> Test
     assert!(!engine.tenant_plane().cached_gate(tid).suspended);
 
     ctrl.fail_next.set(true);
-    BATCH_QUEUE.with(|q| {
-      q.borrow_mut()
-        .push_back(tenant_put_batch(tid.get(), Tso::new(300)))
-    });
+    push_batch(tenant_put_batch(tid.get(), Tso::new(300)));
     instance.infra_tick().await?;
     for _ in 0..8 {
       yield_now().await;
@@ -433,13 +451,7 @@ fn r3l9_03_tenant_cdc_apply_failure_surfaces_gap_instead_of_swallowing() -> Test
       "failed tenant apply_cdc must leave CDC gap open until recovery"
     );
 
-    BATCH_QUEUE.with(|q| {
-      q.borrow_mut().push_back(CdcChangeBatch {
-        slot: KeyspaceSlot::Sys,
-        resolved_ts: Tso::new(301),
-        change_li: Vec::new(),
-      });
-    });
+    push_batch(empty_batch(Tso::new(301)));
     let retry_err = match instance.infra_tick().await {
       Err(err) => err,
       Ok(_) => {
@@ -455,13 +467,7 @@ fn r3l9_03_tenant_cdc_apply_failure_surfaces_gap_instead_of_swallowing() -> Test
     );
 
     ctrl.fail_next.set(false);
-    BATCH_QUEUE.with(|q| {
-      q.borrow_mut().push_back(CdcChangeBatch {
-        slot: KeyspaceSlot::Sys,
-        resolved_ts: Tso::new(302),
-        change_li: Vec::new(),
-      });
-    });
+    push_batch(empty_batch(Tso::new(302)));
     instance.infra_tick().await?;
     assert!(engine.revoke_status(org_id).complete);
     assert!(
@@ -477,17 +483,7 @@ fn r3l9_03_tenant_cdc_apply_failure_surfaces_gap_instead_of_swallowing() -> Test
 fn r3l9_03_corrupt_principal_row_revokes_fail_closed_and_dedups_user_revokes() -> TestResult {
   BATCH_QUEUE.with(|q| q.borrow_mut().clear());
   Runtime::new()?.block_on(async {
-    let cluster = MockKvCluster::new();
-    let cfg = AnyDbConfig::default();
-    let ks = cluster.register_keyspace(&cfg.keyspace)?;
-    let store = CtrlKvStore {
-      inner: cluster.scoped(ks.clone()),
-      ctrl: TenantReadCtrl::default(),
-    };
-    let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
-    let mut instance: AnyDbInstance<CtrlKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
-      .build_with_engine(engine, Tso::ZERO)
-      .await?;
+    let (mut instance, _ctrl, _raw) = ctrl_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let (org, db, _admin) = engine
       .seed(
@@ -541,12 +537,10 @@ fn r3l9_03_corrupt_principal_row_revokes_fail_closed_and_dedups_user_revokes() -
       ));
     }
 
-    BATCH_QUEUE.with(|q| {
-      q.borrow_mut().push_back(CdcChangeBatch {
-        slot: KeyspaceSlot::Sys,
-        resolved_ts: Tso::new(1000),
-        change_li,
-      });
+    push_batch(CdcChangeBatch {
+      slot: KeyspaceSlot::Sys,
+      resolved_ts: Tso::new(1000),
+      change_li,
     });
     instance.infra_tick().await?;
 
@@ -574,21 +568,11 @@ fn r3l9_03_multicore_broadcasts_all_invalidation_on_tenant_cdc_failure_and_satur
 {
   BATCH_QUEUE.with(|q| q.borrow_mut().clear());
   Runtime::new()?.block_on(async {
-    let cluster = MockKvCluster::new();
     let cfg = AnyDbConfig {
       worker_core_cnt: 2,
       ..AnyDbConfig::default()
     };
-    let ks = cluster.register_keyspace(&cfg.keyspace)?;
-    let ctrl = TenantReadCtrl::default();
-    let store = CtrlKvStore {
-      inner: cluster.scoped(ks.clone()),
-      ctrl: ctrl.clone(),
-    };
-    let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
-    let mut instance: AnyDbInstance<CtrlKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
-      .build_with_engine(engine, Tso::ZERO)
-      .await?;
+    let (mut instance, ctrl, _raw) = ctrl_instance(cfg).await?;
     let engine = instance.engine_handle();
     let (org, _db, _role) = engine
       .seed("mc_t", "mc_db", "admin", TimeoutCeiling::default())
@@ -600,10 +584,7 @@ fn r3l9_03_multicore_broadcasts_all_invalidation_on_tenant_cdc_failure_and_satur
     }
 
     ctrl.fail_next.set(true);
-    BATCH_QUEUE.with(|q| {
-      q.borrow_mut()
-        .push_back(tenant_put_batch(tid.get(), Tso::new(500)))
-    });
+    push_batch(tenant_put_batch(tid.get(), Tso::new(500)));
     instance.infra_tick().await?;
     for _ in 0..8 {
       yield_now().await;
@@ -624,13 +605,7 @@ fn r3l9_03_multicore_broadcasts_all_invalidation_on_tenant_cdc_failure_and_satur
     }
 
     ctrl.fail_next.set(false);
-    BATCH_QUEUE.with(|q| {
-      q.borrow_mut().push_back(CdcChangeBatch {
-        slot: KeyspaceSlot::Sys,
-        resolved_ts: Tso::new(501),
-        change_li: Vec::new(),
-      });
-    });
+    push_batch(empty_batch(Tso::new(501)));
     instance.infra_tick().await?;
     for core in 1..instance.core_cnt() {
       let _ = instance.drain_watch(core);
@@ -638,34 +613,18 @@ fn r3l9_03_multicore_broadcasts_all_invalidation_on_tenant_cdc_failure_and_satur
 
     // Pause the worker on one tenant task, then saturate all 64 FIFO slots.
     ctrl.pause_next.set(true);
-    BATCH_QUEUE.with(|q| {
-      q.borrow_mut()
-        .push_back(tenant_put_batch(tid.get(), Tso::new(502)))
-    });
+    push_batch(tenant_put_batch(tid.get(), Tso::new(502)));
     instance.infra_tick().await?;
     ctrl.hit_notify.notified().await;
 
-    let mut sat_changes = Vec::with_capacity(65 * 64);
-    for idx in 1..=(65 * 64_u64) {
-      let synth_org = 10_000 + idx;
-      let handle = TenantRowKey {
-        tenant_id: synth_org,
-      }
-      .to_handle();
-      sat_changes.push(CdcChange::put(
-        colocated_key(synth_org, TenantRow::TABLE.get(), &handle),
-        vec![b'x'],
-        Tso::ZERO,
-        Tso::new(503 + idx),
-      ));
-    }
+    let sat_changes: Vec<CdcChange> = (1..=(65 * 64_u64))
+      .map(|idx| tenant_change(10_000 + idx, b"x", Tso::new(503 + idx)))
+      .collect();
     for (batch_idx, chunk) in sat_changes.chunks(64).enumerate() {
-      BATCH_QUEUE.with(|q| {
-        q.borrow_mut().push_back(CdcChangeBatch {
-          slot: KeyspaceSlot::Sys,
-          resolved_ts: Tso::new(10_000 + batch_idx as u64),
-          change_li: chunk.to_vec(),
-        });
+      push_batch(CdcChangeBatch {
+        slot: KeyspaceSlot::Sys,
+        resolved_ts: Tso::new(10_000 + batch_idx as u64),
+        change_li: chunk.to_vec(),
       });
     }
     // Drain worker invalidation rings between ticks (simulating active worker cores)
@@ -704,18 +663,7 @@ fn r3l9_03_multicore_broadcasts_all_invalidation_on_tenant_cdc_failure_and_satur
 fn r3l9_03_instance_drop_stops_worker_without_retaining_plane_rc() -> TestResult {
   BATCH_QUEUE.with(|q| q.borrow_mut().clear());
   Runtime::new()?.block_on(async {
-    let cluster = MockKvCluster::new();
-    let cfg = AnyDbConfig::default();
-    let ks = cluster.register_keyspace(&cfg.keyspace)?;
-    let ctrl = TenantReadCtrl::default();
-    let store = CtrlKvStore {
-      inner: cluster.scoped(ks.clone()),
-      ctrl: ctrl.clone(),
-    };
-    let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
-    let mut instance: AnyDbInstance<CtrlKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
-      .build_with_engine(engine, Tso::ZERO)
-      .await?;
+    let (mut instance, ctrl, _raw) = ctrl_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
     let plane_weak = Rc::downgrade(engine.tenant_plane());
     let (org, _db, _role) = engine
@@ -725,10 +673,7 @@ fn r3l9_03_instance_drop_stops_worker_without_retaining_plane_rc() -> TestResult
     engine.tenant_plane().load_gate(tid).await?;
 
     ctrl.pause_next.set(true);
-    BATCH_QUEUE.with(|q| {
-      q.borrow_mut()
-        .push_back(tenant_put_batch(tid.get(), Tso::new(600)))
-    });
+    push_batch(tenant_put_batch(tid.get(), Tso::new(600)));
     instance.infra_tick().await?;
     ctrl.hit_notify.notified().await;
 
@@ -740,6 +685,104 @@ fn r3l9_03_instance_drop_stops_worker_without_retaining_plane_rc() -> TestResult
     assert!(
       plane_weak.upgrade().is_none(),
       "dropping AnyDbInstance must stop the tenant CDC worker and release all Rc<TenantPlane> refs"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r3l9_03_tenant_cdc_retry_buffer_fences_saturation_and_recovers() -> TestResult {
+  BATCH_QUEUE.with(|q| q.borrow_mut().clear());
+  Runtime::new()?.block_on(async {
+    let (mut instance, ctrl, raw) = ctrl_instance(AnyDbConfig::default()).await?;
+    let engine = instance.engine_handle();
+    let (org, _db, _role) = engine
+      .seed("fence_t", "fence_db", "admin", TimeoutCeiling::default())
+      .await?;
+    let org_id = OrgId::new(org.tenant_id);
+    let tid = TenantId::new(org.tenant_id).ok_or("zero tenant")?;
+    engine.tenant_plane().load_gate(tid).await?;
+    // A decodable tenant row keeps synthetic events out of the revocation path.
+    let val = raw
+      .get(&tenant_row_key(tid.get()), None, None)
+      .await?
+      .ok_or("seeded tenant row")?;
+    let admin_plane = TenantPlane::new(raw)?;
+    let cap = CtrlInstance::TENANT_CDC_RETRY_FENCE;
+
+    // Park the worker in flight so every bounded FIFO slot fills up.
+    ctrl.pause_next.set(true);
+    push_batch(tenant_put_batch(tid.get(), Tso::new(700)));
+    instance.infra_tick().await?;
+    ctrl.hit_notify.notified().await;
+    // The first queued task also carries the real tenant for post-fence recovery.
+    let fill_li: Vec<u64> = [tid.get()].into_iter().chain(20_000..20_063).collect();
+    push_batch(tenant_batch(fill_li, &val, Tso::new(701)));
+    for idx in 2..=64_u64 {
+      push_batch(tenant_batch(
+        (0..64).map(|n| 20_000 + idx * 100 + n),
+        &val,
+        Tso::new(700 + idx),
+      ));
+    }
+    for _ in 0..512 {
+      if BATCH_QUEUE.with(|q| q.borrow().is_empty()) {
+        break;
+      }
+      for core in 1..instance.core_cnt() {
+        let _ = instance.drain_watch(core);
+      }
+      instance.infra_tick().await?;
+    }
+    assert_eq!(instance.tenant_cdc_retry_len(), (0, 0));
+
+    // Include the cached real tenant so `replay_failed` exercises KV I/O
+    // when `ctrl.fail_next` is armed, and exceed the fence by 128 entries.
+    let overflow_li: Vec<u64> = [tid.get()]
+      .into_iter()
+      .chain((1..cap as u64 + 128).map(|n| 30_000 + n))
+      .collect();
+    push_batch(tenant_batch(overflow_li, &val, Tso::new(900)));
+    assert!(matches!(tick_err(&mut instance).await?, AnydbError::Cdc(_)));
+    assert_eq!(instance.tenant_cdc_retry_len(), (cap, cap));
+    // The fence keeps `gap_ts` set, so the next tick rebuilds from the checkpoint.
+    assert!(matches!(tick_err(&mut instance).await?, AnydbError::Cdc(_)));
+    assert_eq!(instance.tenant_cdc_retry_len(), (cap, cap));
+
+    // Resume the parked worker so its paused apply finishes before the failure
+    // below is injected and the replay cannot block on it.
+    ctrl.resume_notify.notify_one();
+    for _ in 0..128 {
+      yield_now().await;
+    }
+
+    // A failing replay re-pushes the same tenants and cannot exceed the fence.
+    ctrl.fail_next.set(true);
+    push_batch(tenant_batch(
+      (0..128).map(|n| 40_000 + n),
+      &val,
+      Tso::new(901),
+    ));
+    assert!(matches!(tick_err(&mut instance).await?, AnydbError::Cdc(_)));
+    assert_eq!(instance.tenant_cdc_retry_len(), (cap, cap));
+
+    // Recovery drains the fenced buffer and pending tasks re-apply the tenant.
+    ctrl.fail_next.set(false);
+    admin_plane.set_suspended(TenantId::ROOT, tid, true).await?;
+    push_batch(empty_batch(Tso::new(902)));
+    instance.infra_tick().await?;
+    assert_eq!(instance.tenant_cdc_retry_len(), (0, 0));
+    assert!(engine.revoke_status(org_id).complete);
+    for _ in 0..4096 {
+      if engine.tenant_plane().cached_gate(tid).suspended {
+        break;
+      }
+      yield_now().await;
+    }
+    assert!(
+      engine.tenant_plane().cached_gate(tid).suspended,
+      "fenced tenant must converge on fresh KV state after the fence recovers"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

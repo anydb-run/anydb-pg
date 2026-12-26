@@ -1,9 +1,7 @@
 //! Ordered catalog CDC feed wiring for the embedded PostgreSQL instance.
 //!
-//! The feed body, batch projection and invalidation coalescing live in the
-//! protocol-neutral [`anydb_runtime`] module. This file only binds the feed to
-//! the mock cluster or the core's real TiKV client and restarts it after a
-//! terminal poll failure.
+//! The feed body lives in [`anydb_runtime`]; this file binds it to the store,
+//! restarts it after a terminal poll failure and fences tenant retry growth.
 
 use core::{cell::RefCell, mem::take, result::Result as CoreResult};
 use std::{
@@ -61,7 +59,7 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
 
   /// Whether an ordered tenant CDC failure has raised an unconsumed gap.
   pub(super) fn has_tenant_cdc_gap(&self) -> bool {
-    self.tenant_cdc.has_gap()
+    self.tenant_cdc.queue.borrow().gap_ts.is_some()
   }
 
   /// Replays any previously failed tenant CDC updates before clearing a feed gap.
@@ -73,7 +71,7 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
   }
 
   pub(super) async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    if let Some(gap_ts) = self.tenant_cdc.take_gap() {
+    if let Some(gap_ts) = self.tenant_cdc.queue.borrow_mut().gap_ts.take() {
       log::warn!(
         "anydb: tenant CDC apply failed at ts {}, triggering feed recovery",
         gap_ts.get()
@@ -219,10 +217,23 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
 }
 
 impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> AnyDbInstance<B, S> {
+  /// Hard cap of the tenant CDC retry buffer, in events and distinct tenants.
+  pub const TENANT_CDC_RETRY_FENCE: usize = TENANT_CDC_RETRY_CAP;
+
   /// Readiness notification fired when the instance has a CDC batch to drain.
   #[must_use]
   pub fn infra_wake(&self) -> Rc<Notify> {
     self.cdc.ready_wake()
+  }
+
+  /// Occupancy of the tenant CDC retry buffer as `(events, distinct tenants)`.
+  ///
+  /// Neither value exceeds [`Self::TENANT_CDC_RETRY_FENCE`]: the buffer drops
+  /// further events and falls back to checkpoint recovery.
+  #[must_use]
+  pub fn tenant_cdc_retry_len(&self) -> (usize, usize) {
+    let st = self.cdc.tenant_cdc.queue.borrow();
+    (st.retry_li.len(), st.retry_set.len())
   }
 
   /// Marks every catalog cache dirty and restarts the feed after a poll failure.
@@ -262,10 +273,8 @@ pub(crate) fn next_backoff(current: u64) -> u64 {
   }
 }
 
-/// Publishes one invalidation onto the worker mesh.
-///
-/// A publish or wake failure means a worker core can keep serving a stale
-/// descriptor, so the Infra core stops instead of swallowing it.
+/// Publishes one invalidation onto the worker mesh, stopping the Infra core on
+/// failure because a worker could otherwise keep serving a stale descriptor.
 pub(crate) fn publish_invalidation(
   watch: &mut WatchRouter<PlatWake>,
   key: InvalidationKey,
@@ -277,11 +286,8 @@ pub(crate) fn publish_invalidation(
     .map_err(|err| format!("invalidation publish failed: {err}"))
 }
 
-/// Drains every locally submitted invalidation into the engine and the watcher.
-///
-/// A local DDL wakes the Infra core through `source`, so draining it before
-/// every wait publishes the change to the workers without the periodic RPC
-/// delay.
+/// Drains every locally submitted invalidation into the engine and the watcher
+/// before every wait, so a local DDL skips the periodic RPC delay.
 pub(crate) fn drain_source_invalidation<B: KvStore + Clone + 'static>(
   source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
   engine: &EngineCtx<B>,
@@ -318,6 +324,19 @@ fn parse_stats_key_table(key: &[u8]) -> Option<(OrgId, anydb_base::DatabaseId, i
   ))
 }
 
+/// Whether `key` is the table-lock invalidation of one physical table.
+fn is_same_table_lock(key: &InvalidationKey, org_id: u64, db_id: u64, table_id: u64) -> bool {
+  matches!(
+    key,
+    InvalidationKey::TableLock {
+      org_id: s_org,
+      db_id: s_db,
+      table_id: s_tbl,
+      ..
+    } if s_org.get() == org_id && s_db.get() == db_id && *s_tbl == table_id
+  )
+}
+
 /// Extracts `SYS_STATS`, table-lock and `SYS_NODE_LEASE` invalidations from one CDC batch.
 ///
 /// Deduplicates within the batch so bulk `ANALYZE` or lease bursts emit a single
@@ -342,27 +361,17 @@ pub(crate) fn extract_control_invalidation_li(
       continue;
     }
     if let Some((org_id, db_id, table_id)) = parse_table_lock_guard_key(&change.key) {
-      let guard_mask = match change.value() {
-        None => Some(0),
-        Some(raw) => decode_table_lock_guard_mask(raw),
-      };
+      let guard_mask = change.value().map_or(Some(0), decode_table_lock_guard_mask);
       let key = InvalidationKey::TableLock {
         org_id: OrgId::new(org_id),
         db_id: DatabaseId::new(db_id),
         table_id,
         guard_mask,
       };
-      if let Some((seen, ts)) = out_li.iter_mut().find(|(seen, _)| {
-        matches!(
-          seen,
-          InvalidationKey::TableLock {
-            org_id: s_org,
-            db_id: s_db,
-            table_id: s_tbl,
-            ..
-          } if s_org.get() == org_id && s_db.get() == db_id && *s_tbl == table_id
-        )
-      }) {
+      if let Some((seen, ts)) = out_li
+        .iter_mut()
+        .find(|(seen, _)| is_same_table_lock(seen, org_id, db_id, table_id))
+      {
         *seen = key;
         *ts = (*ts).max(change.commit_ts);
       } else {
@@ -374,17 +383,15 @@ pub(crate) fn extract_control_invalidation_li(
       // A holder Put without a guard row update in the same transaction
       // conservatively forces TiKV verification so no lock bit can be missed.
       if change.value().is_some() {
-        let found = out_li.iter_mut().find(|(seen, _)| {
-          matches!(
-            seen,
-            InvalidationKey::TableLock {
-              org_id: s_org,
-              db_id: s_db,
-              table_id: s_tbl,
-              ..
-            } if s_org.get() == org_id && s_db.get() == db_id && *s_tbl == table_id
-          )
-        });
+        let holder = InvalidationKey::TableLock {
+          org_id: OrgId::new(org_id),
+          db_id: DatabaseId::new(db_id),
+          table_id,
+          guard_mask: None,
+        };
+        let found = out_li
+          .iter_mut()
+          .find(|(seen, _)| is_same_table_lock(seen, org_id, db_id, table_id));
         match found {
           Some((
             InvalidationKey::TableLock {
@@ -394,23 +401,10 @@ pub(crate) fn extract_control_invalidation_li(
             ts,
           )) if *ts >= change.commit_ts => {}
           Some((seen, ts)) => {
-            *seen = InvalidationKey::TableLock {
-              org_id: OrgId::new(org_id),
-              db_id: DatabaseId::new(db_id),
-              table_id,
-              guard_mask: None,
-            };
+            *seen = holder;
             *ts = (*ts).max(change.commit_ts);
           }
-          None => out_li.push((
-            InvalidationKey::TableLock {
-              org_id: OrgId::new(org_id),
-              db_id: DatabaseId::new(db_id),
-              table_id,
-              guard_mask: None,
-            },
-            change.commit_ts,
-          )),
+          None => out_li.push((holder, change.commit_ts)),
         }
       }
       continue;
@@ -445,6 +439,8 @@ pub(crate) fn apply_node_lease_change_li<B: KvStore + Clone + 'static, S: CdcFee
 
 const TENANT_CDC_QUEUE_CAP: usize = 64;
 const TENANT_CDC_TASK_TENANT_CAP: usize = 64;
+/// Hard cap of the tenant CDC retry buffer, in events and distinct tenants.
+const TENANT_CDC_RETRY_CAP: usize = TENANT_CDC_QUEUE_CAP * TENANT_CDC_TASK_TENANT_CAP;
 
 struct TenantCdcTask {
   max_ts: Tso,
@@ -463,19 +459,42 @@ struct TenantCdcQueue {
 }
 
 impl TenantCdcQueue {
-  fn push_retry(&mut self, ts: Tso, event_li: Vec<CdcEvent>, set_gap: bool) {
+  /// Appends retry events inside [`TENANT_CDC_RETRY_CAP`], dropping the rest
+  /// and reporting saturation so the caller recovers from the CDC checkpoint.
+  fn push_retry(&mut self, ts: Tso, event_li: Vec<CdcEvent>, set_gap: bool) -> bool {
+    let mut saturated = false;
     for ev in event_li {
-      if let Some((org_id, ..)) = RuntimeInvalidation::parse_colocated_row_key(ev.key.as_slice())
-        && self.retry_set.insert(org_id.get())
-      {
+      let Some((org_id, ..)) = RuntimeInvalidation::parse_colocated_row_key(ev.key.as_slice())
+      else {
+        continue;
+      };
+      if self.retry_li.len() >= TENANT_CDC_RETRY_CAP && !self.retry_set.contains(&org_id.get()) {
+        saturated = true;
+        break;
+      }
+      if self.retry_set.insert(org_id.get()) {
         self.retry_li.push(ev);
       }
     }
     self.retry_ts = self.retry_ts.max(ts);
-    if set_gap {
+    if saturated {
+      log::warn!(
+        "anydb: tenant CDC retry buffer fenced at {} events, ts {}",
+        TENANT_CDC_RETRY_CAP,
+        ts.get()
+      );
+    }
+    if saturated || set_gap {
       self.gap_ts = Some(self.gap_ts.map_or(ts, |cur| cur.max(ts)));
     }
+    saturated
   }
+}
+
+/// Re-queues `(tenant, event)` pairs rejected by the FIFO queue or its worker.
+fn retry_pending_events(st: &mut TenantCdcQueue, max_ts: Tso, events: Vec<(u64, CdcEvent)>) {
+  let ev_li: Vec<CdcEvent> = events.into_iter().map(|(_, ev)| ev).collect();
+  st.push_retry(max_ts, ev_li, false);
 }
 
 /// Instance-owned bounded FIFO coordinator for ordered `TenantPlane::apply_cdc`.
@@ -510,14 +529,6 @@ impl TenantCdcState {
     self.worker_abort.abort();
     self.wake.notify_waiter_li();
     self.idle_notify.notify_waiter_li();
-  }
-
-  fn has_gap(&self) -> bool {
-    self.queue.borrow().gap_ts.is_some()
-  }
-
-  fn take_gap(&self) -> Option<Tso> {
-    self.queue.borrow_mut().gap_ts.take()
   }
 
   async fn replay_failed<B: KvStore + Clone + 'static>(
@@ -584,11 +595,7 @@ impl TenantCdcState {
           "anydb: tenant CDC worker unavailable, fencing ts {}",
           max_ts.get()
         );
-        self.queue.borrow_mut().push_retry(
-          max_ts,
-          events.into_iter().map(|(_, ev)| ev).collect(),
-          false,
-        );
+        retry_pending_events(&mut self.queue.borrow_mut(), max_ts, events);
         return Err(max_ts);
       }
       self.worker_started = true;
@@ -614,11 +621,7 @@ impl TenantCdcState {
         st.pending.len(),
         max_ts.get()
       );
-      st.push_retry(
-        max_ts,
-        events.into_iter().map(|(_, ev)| ev).collect(),
-        false,
-      );
+      retry_pending_events(&mut st, max_ts, events);
       return Err(max_ts);
     }
 
@@ -647,10 +650,7 @@ async fn run_tenant_cdc_worker<B: KvStore + Clone + 'static>(
   feed_wake: Rc<Notify>,
   stop: AbortToken,
 ) {
-  loop {
-    if stop.is_aborted() {
-      break;
-    }
+  while !stop.is_aborted() {
     let next = {
       let Some(queue_rc) = queue.upgrade() else {
         break;

@@ -337,6 +337,20 @@ fn copy_legacy_binary_prefix_and_conflicting_option() -> TestResult {
       out.as_slice(),
       [ExecOutput::CopyIn { binary: true, .. }]
     ));
+    let empty_err = match session
+      .copy_in_finish(TimeoutBudget::empty(), &AbortSource::new().token())
+      .await
+    {
+      Ok(cnt) => {
+        return Err(format!("empty binary COPY must fail, got {cnt} rows").into());
+      }
+      Err(err) => err,
+    };
+    assert_eq!(empty_err.sqlstate, "22P04");
+    exec_ok(&mut session, "copy binary cp_bin from stdin").await?;
+    let mut empty_with_trailer = copy_header();
+    pg_copy_wire::BinaryWriter::write_trailer(&mut empty_with_trailer);
+    send_copy_in(&mut session, &empty_with_trailer).await?;
     assert_eq!(finish_copy_in(&mut session).await?, 0);
     for (sql, code) in [
       (
@@ -459,6 +473,20 @@ fn copy_rejects_unsupported_and_invalid_option() -> TestResult {
       out.as_slice(),
       [ExecOutput::CopyIn { binary: true, .. }]
     ));
+    let empty_err = match session
+      .copy_in_finish(TimeoutBudget::empty(), &AbortSource::new().token())
+      .await
+    {
+      Ok(cnt) => {
+        return Err(format!("empty binary COPY must fail, got {cnt} rows").into());
+      }
+      Err(err) => err,
+    };
+    assert_eq!(empty_err.sqlstate, "22P04");
+    exec_ok(&mut session, "copy cp_bad_opt from stdin binary").await?;
+    let mut empty_with_trailer = copy_header();
+    pg_copy_wire::BinaryWriter::write_trailer(&mut empty_with_trailer);
+    send_copy_in(&mut session, &empty_with_trailer).await?;
     assert_eq!(finish_copy_in(&mut session).await?, 0);
     Ok(())
   })

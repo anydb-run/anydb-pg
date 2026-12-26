@@ -132,13 +132,14 @@ impl<B: KvStore + Clone + 'static> CopyOutStream<B> {
           .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
         span_li.push(Some((start, field_buf.len())));
       }
-      let row_slices: Vec<Option<&[u8]>> = span_li
-        .iter()
-        .copied()
-        .map(|span| span.and_then(|(start, end)| field_buf.get(start..end)))
-        .collect();
-      BinaryWriter::write_row(&mut frame, &row_slices)
-        .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
+      BinaryWriter::write_row_with(
+        &mut frame,
+        span_li
+          .iter()
+          .copied()
+          .map(|span| span.and_then(|(start, end)| field_buf.get(start..end))),
+      )
+      .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
     }
     Ok(frame)
   }

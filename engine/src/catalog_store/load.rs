@@ -29,7 +29,7 @@ use crate::{
   Result,
   engine::{ObjAclKind, SubscriptionEntry},
   plugin_host::{PersistedCFunc, PersistedExtension},
-  sql::EmbedTable,
+  sql::{EmbedTable, util::join_wave},
 };
 
 struct ExtLoadOut<'a> {
@@ -139,20 +139,28 @@ async fn load_db_tables_at<B: KvStore + Clone + 'static>(
   Ok(out)
 }
 
-async fn load_db_meta_objects_at<B: KvStore + Clone + 'static>(
+const ALL_META_KINDS: [MetaKind; 8] = [
+  MetaKind::View,
+  MetaKind::Sequence,
+  MetaKind::Enum,
+  MetaKind::Policy,
+  MetaKind::Trigger,
+  MetaKind::Publication,
+  MetaKind::Subscription,
+  MetaKind::Extension,
+];
+
+async fn load_db_meta_kind_at<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
+  kind: MetaKind,
   org_id: OrgId,
   db_id: DatabaseId,
   ts: Tso,
   deadline: Option<DeadlineMs>,
 ) -> Result<Vec<(MetaKind, MetaObject)>> {
-  let begin = meta_object_db_prefix(MetaKind::View.table_id(), org_id.get(), db_id.get());
-  let end = prefix_end(&meta_object_db_prefix(
-    MetaKind::Extension.table_id(),
-    org_id.get(),
-    db_id.get(),
-  ))
-  .ok_or(CatalogError::CorruptKey)?;
+  let tid = kind.table_id();
+  let begin = meta_object_db_prefix(tid, org_id.get(), db_id.get());
+  let end = prefix_end(&begin).ok_or(CatalogError::CorruptKey)?;
   let pair_li = catalog
     .backend()
     .scan(
@@ -163,22 +171,39 @@ async fn load_db_meta_objects_at<B: KvStore + Clone + 'static>(
     .await?;
   let mut out = Vec::with_capacity(pair_li.len());
   for pair in pair_li {
-    let Some(tid) = table_id_of(&pair.key) else {
+    if table_id_of(&pair.key) != Some(tid) {
       return Err(CatalogError::CorruptKey.into());
-    };
-    let Some(kind) = MetaKind::from_table_id(tid) else {
-      continue;
-    };
+    }
     let (key_org, key_db, ..) =
       parse_meta_object_key(tid, &pair.key).ok_or(CatalogError::CorruptKey)?;
     if key_org != org_id.get() || key_db != db_id.get() {
-      continue;
+      return Err(CatalogError::CorruptKey.into());
     }
     let obj = MetaObject::decode(&pair.val)?;
     if obj.org_id != org_id || obj.db_id != db_id {
       return Err(CatalogError::CorruptValue.into());
     }
     out.push((kind, obj));
+  }
+  Ok(out)
+}
+
+async fn load_db_meta_objects_at<B: KvStore + Clone + 'static>(
+  catalog: &Catalog<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  ts: Tso,
+  deadline: Option<DeadlineMs>,
+) -> Result<Vec<(MetaKind, MetaObject)>> {
+  let fut_li: Vec<_> = ALL_META_KINDS
+    .into_iter()
+    .map(|kind| load_db_meta_kind_at(catalog, kind, org_id, db_id, ts, deadline))
+    .collect();
+  let per_kind_li = join_wave(fut_li).await?;
+  let total_len: usize = per_kind_li.iter().map(Vec::len).sum();
+  let mut out = Vec::with_capacity(total_len);
+  for mut rows in per_kind_li {
+    out.append(&mut rows);
   }
   Ok(out)
 }

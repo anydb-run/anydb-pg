@@ -237,10 +237,9 @@ pub(crate) fn caller_has_execute<B: KvStore + Clone + 'static>(
   }
   let org_id = OrgId::new(auth.tenant_id.get());
   let auth_role_id = RoleId::new(auth.principal_id.get());
-  if auth.is_superuser
-    || granted_li
-      .iter()
-      .any(|role_id| *role_id == PUBLIC_ROLE_ID || *role_id == auth_role_id)
+  if granted_li
+    .iter()
+    .any(|role_id| *role_id == PUBLIC_ROLE_ID || *role_id == auth_role_id)
   {
     return true;
   }

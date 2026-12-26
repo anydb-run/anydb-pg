@@ -507,3 +507,144 @@ fn copy_in_binary_rejects_bit16_and_bit31_critical_flags() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn copy_in_binary_rejects_missing_trailer_and_empty_stream() -> TestResult {
+  run_test(|| async {
+    let mut s = new_session().await?;
+    exec_ok(&mut s, "create table cp_bin_eof (id int, txt text)").await?;
+
+    // 1. 0-byte empty binary stream must fail on finish with 22P04.
+    exec_ok(&mut s, "copy cp_bin_eof from stdin (format binary)").await?;
+    let empty_err = match s
+      .copy_in_finish(TimeoutBudget::empty(), &AbortSource::new().token())
+      .await
+    {
+      Ok(cnt) => {
+        return Err(format!("0-byte binary COPY must fail, got {cnt} rows").into());
+      }
+      Err(err) => err,
+    };
+    assert_eq!(empty_err.sqlstate, "22P04");
+    assert_cell(&mut s, "select count(*) from cp_bin_eof", "0").await?;
+
+    // 2. Header-only binary stream without -1 trailer must fail with 22P04.
+    exec_ok(&mut s, "copy cp_bin_eof from stdin (format binary)").await?;
+    send_copy_in(&mut s, &copy_header()).await?;
+    let hdr_err = match s
+      .copy_in_finish(TimeoutBudget::empty(), &AbortSource::new().token())
+      .await
+    {
+      Ok(cnt) => {
+        return Err(format!("header-only binary COPY must fail, got {cnt} rows").into());
+      }
+      Err(err) => err,
+    };
+    assert_eq!(hdr_err.sqlstate, "22P04");
+    assert_cell(&mut s, "select count(*) from cp_bin_eof", "0").await?;
+
+    // 3. Header + row without -1 trailer must fail with 22P04 and roll back the batch.
+    let mut truncated = copy_header();
+    push_binary_row(&mut truncated, 1, Some("missing_trailer"));
+    exec_ok(&mut s, "copy cp_bin_eof from stdin (format binary)").await?;
+    send_copy_in(&mut s, &truncated).await?;
+    let row_err = match s
+      .copy_in_finish(TimeoutBudget::empty(), &AbortSource::new().token())
+      .await
+    {
+      Ok(cnt) => {
+        return Err(format!("binary COPY missing trailer must fail, got {cnt} rows").into());
+      }
+      Err(err) => err,
+    };
+    assert_eq!(row_err.sqlstate, "22P04");
+    assert_cell(&mut s, "select count(*) from cp_bin_eof", "0").await?;
+
+    // 4. Same payload with -1 trailer commits cleanly.
+    pg_copy_wire::BinaryWriter::write_trailer(&mut truncated);
+    exec_ok(&mut s, "copy cp_bin_eof from stdin (format binary)").await?;
+    send_copy_in(&mut s, &truncated).await?;
+    assert_eq!(finish_copy_in(&mut s).await?, 1);
+    assert_cell(&mut s, "select count(*) from cp_bin_eof", "1").await?;
+    Ok(())
+  })
+}
+
+async fn copy_out_binary(session: &mut Session, sql: &str) -> Result<(Vec<u8>, String), TestError> {
+  let budget = TimeoutBudget::empty();
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let out = session
+    .execute_simple(sql, budget, &token)
+    .await
+    .map_err(diag)?;
+  let binary = match out.as_slice() {
+    [ExecOutput::CopyOut(start)] => start.binary,
+    _ => return Err("COPY TO output expected".into()),
+  };
+  drop(out);
+  if !binary {
+    return Err("binary COPY output expected".into());
+  }
+  let mut bytes = Vec::new();
+  loop {
+    match session.next_copy_out(budget, &token).await.map_err(diag)? {
+      CopyOutStep::Chunk(chunk) => bytes.extend_from_slice(&chunk),
+      CopyOutStep::Done(tag) => return Ok((bytes, tag)),
+    }
+  }
+}
+
+#[test]
+fn copy_out_binary_write_row_with_roundtrips_rows_and_nulls() -> TestResult {
+  run_test(|| async {
+    let mut s = new_session().await?;
+    exec_ok(&mut s, "create table cp_bin_src (id int, txt text)").await?;
+    exec_ok(&mut s, "create table cp_bin_dst (id int, txt text)").await?;
+    exec_ok(&mut s, "create table cp_bin_empty (id int, txt text)").await?;
+
+    let (empty_bytes, empty_tag) =
+      copy_out_binary(&mut s, "copy cp_bin_empty to stdout (format binary)").await?;
+    assert_eq!(empty_tag, "COPY 0");
+    assert!(empty_bytes.starts_with(pg_copy_wire::PG_COPY_SIGNATURE));
+    assert!(empty_bytes.ends_with(&(-1_i16).to_be_bytes()));
+    assert_eq!(
+      run_copy_in(
+        &mut s,
+        "copy cp_bin_dst from stdin (format binary)",
+        &empty_bytes
+      )
+      .await?,
+      0
+    );
+
+    exec_ok(
+      &mut s,
+      "insert into cp_bin_src values (1, 'alpha'), (2, null), (3, 'gamma')",
+    )
+    .await?;
+    let (wire_bytes, tag) =
+      copy_out_binary(&mut s, "copy cp_bin_src to stdout (format binary)").await?;
+    assert_eq!(tag, "COPY 3");
+    assert!(wire_bytes.starts_with(pg_copy_wire::PG_COPY_SIGNATURE));
+    assert!(wire_bytes.ends_with(&(-1_i16).to_be_bytes()));
+    assert_eq!(
+      run_copy_in(
+        &mut s,
+        "copy cp_bin_dst from stdin (format binary)",
+        &wire_bytes
+      )
+      .await?,
+      3
+    );
+    assert_eq!(
+      query_cell_li(&mut s, "select id, txt from cp_bin_dst order by id").await?,
+      vec![
+        vec![Some("1".into()), Some("alpha".into())],
+        vec![Some("2".into()), None],
+        vec![Some("3".into()), Some("gamma".into())],
+      ]
+    );
+    Ok(())
+  })
+}

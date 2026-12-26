@@ -1,43 +1,12 @@
 //! Extension drop ordering, scope teardown, and transactional `SYS_META_EXT` helpers.
 
-use anydb_base::{DatabaseId, OidMap, WireWriter};
+use anydb_base::DatabaseId;
 use anydb_catalog::{CatalogNameKind, MetaKind, MetaObject, meta_name_key, meta_object_key};
 use anydb_plugin_core::LocalPluginCallCtx;
 use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_store::LocalKeyState;
 
 use super::prelude::*;
-
-fn encode_c_func_meta_obj(
-  key: catalog_store::MetaKey,
-  cf: &PersistedCFunc,
-) -> PgResult<MetaObject> {
-  let mut w = WireWriter::with_capacity(48);
-  w.u8(1);
-  w.u8(2);
-  w.raw(cf.name.as_bytes())
-    .map_err(|_| internal("c_func name too long"))?;
-  w.raw(cf.module_path.as_bytes())
-    .map_err(|_| internal("c_func module_path too long"))?;
-  w.raw(cf.symbol.as_bytes())
-    .map_err(|_| internal("c_func symbol too long"))?;
-  let arg_len = u32::try_from(cf.arg_ty_li.len())
-    .map_err(|_| internal("c_func argument list exceeds wire limit"))?;
-  w.u32(arg_len);
-  for ty in &cf.arg_ty_li {
-    w.u32(OidMap::oid(*ty).get());
-  }
-  w.u32(OidMap::oid(cf.ret_ty).get());
-  w.bool(cf.returns_set);
-  w.bool(cf.strict);
-  w.u8(cf.volatility);
-  Ok(catalog_store::meta_obj(
-    key,
-    &cf.name,
-    u32::try_from(key.object_id).unwrap_or_default(),
-    w.buf,
-  ))
-}
 
 /// Checks whether `name` has a live `SYS_META_EXT` extension row visible to `txn`.
 pub(super) async fn live_extension_exists_in_txn<B: KvStore + Clone + 'static>(
@@ -289,7 +258,14 @@ pub(super) async fn put_c_func_in_txn<B: KvStore + Clone + 'static>(
       .await
       .map_err(store_diag);
   };
-  let obj = encode_c_func_meta_obj(key, cf)?;
+  let schema_oid =
+    u32::try_from(key.object_id).map_err(|_| internal("c_func object id exceeds u32"))?;
+  let obj = catalog_store::meta_obj(
+    key,
+    &cf.name,
+    schema_oid,
+    catalog_store::encode_c_func_payload(cf),
+  );
   let row_bytes = obj.encode().map_err(store_diag)?;
   let row_key = meta_object_key(
     MetaKind::Extension.table_id(),
