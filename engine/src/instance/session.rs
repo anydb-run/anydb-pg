@@ -382,8 +382,20 @@ impl<B: KvStore + Clone + 'static> SessionHandle<B> {
         .session
         .parse("", sql, &param_oid_li, budget, &token)
         .await?;
-      let required_cnt = match self.session.describe_stmt("").await {
-        Ok(desc) => desc.param_oid_li.len(),
+      let (required_cnt, desc_col_li, desc_oid_li) = match self.session.describe_stmt("").await {
+        Ok(desc) => (
+          desc.param_oid_li.len(),
+          desc
+            .field_li
+            .iter()
+            .map(|col| col.name.to_owned())
+            .collect::<Vec<_>>(),
+          desc
+            .field_li
+            .iter()
+            .map(|col| col.type_oid)
+            .collect::<Vec<_>>(),
+        ),
         Err(err) => {
           let _ = self.session.close_stmt("").await;
           return Err(err);
@@ -449,7 +461,14 @@ impl<B: KvStore + Clone + 'static> SessionHandle<B> {
             suspended: false,
           })
         }
-        Ok(other) => Ok(own_typed_output(other)),
+        Ok(other) => {
+          let mut outcome = own_typed_output(other);
+          if outcome.col_li.is_empty() && !desc_col_li.is_empty() {
+            outcome.col_li = desc_col_li;
+            outcome.col_oid_li = desc_oid_li;
+          }
+          Ok(outcome)
+        }
         Err(err) => Err(err),
       };
       let _ = self.session.close_portal("").await;
