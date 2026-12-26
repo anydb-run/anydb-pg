@@ -31,8 +31,50 @@ fn apply_infra_cdc_recovery<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpe
   Ok(())
 }
 
-/// Runs the dedicated Infra core until the stop channel closes.
-pub(crate) async fn infra_core<B, S, Boot, Bf>(
+/// Releases the `infra_flushed` broadcast handle even if `infra_core` returns early.
+struct InfraFlushedGuard(Option<CloseHandle<mpmc::Null>>);
+
+impl InfraFlushedGuard {
+  fn release(&mut self) {
+    drop(self.0.take());
+  }
+}
+
+impl Drop for InfraFlushedGuard {
+  fn drop(&mut self) {
+    drop(self.0.take());
+  }
+}
+
+/// Runs the dedicated Infra core until the stop channel closes, then releases workers and closes core 0 backends.
+pub(crate) async fn infra_core<B, S, Boot, Bf, PostStop, Pfut>(
+  cfg: &AnyDbConfig,
+  input: &mut InfraInput<'_>,
+  boot: &Boot,
+  post_flush_stop: Option<&PostStop>,
+) -> CoreResult<(), String>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B>,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  PostStop: Fn(usize) -> Pfut + Sync,
+  Pfut: Future<Output = CoreResult<(), String>>,
+{
+  let mut flushed_guard = InfraFlushedGuard(input.infra_flushed_tx.take());
+  let outcome = run_infra_core_inner::<B, S, Boot, Bf>(cfg, input, boot).await;
+  // Notify waiting SQL cores as soon as `collector.flush` finishes (or on early
+  // exit) so worker backends stay live during final usage commits and tear
+  // down concurrently once usage has settled.
+  flushed_guard.release();
+  let post_outcome = match post_flush_stop {
+    Some(hook) => hook(0).await,
+    None => Ok(()),
+  };
+  super::merge_core_outcome(outcome, post_outcome)
+}
+
+async fn run_infra_core_inner<B, S, Boot, Bf>(
   cfg: &AnyDbConfig,
   input: &mut InfraInput<'_>,
   boot: &Boot,

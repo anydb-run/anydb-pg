@@ -1,7 +1,7 @@
 //! Pinned `N + 1` topology: one Infra core plus the SQL worker cores.
 
 use core::{
-  future::{Future, pending},
+  future::{Future, Ready, pending},
   num::NonZeroU16,
   result::Result as CoreResult,
   time::Duration,
@@ -27,8 +27,8 @@ use hio::{
   topo::{CpuInfo, Placement, Topology, pin_verify, probe},
 };
 use hio_chan::{
-  AsyncRx, AsyncTx, MAsyncRx, MAsyncTx, Mux, RecvErr, TryRecvErr, mpmc, mpsc, oneshot::OneshotTx,
-  spsc,
+  AsyncRx, AsyncTx, CloseHandle, MAsyncRx, MAsyncTx, Mux, RecvErr, TryRecvErr, mpmc, mpsc,
+  oneshot::OneshotTx, spsc,
 };
 use hio_exec::{sleep, timeout};
 use hio_sync::AbortSource;
@@ -46,7 +46,9 @@ pub use coordinator::{
   CoreReport, CoreReportRx, CoreReportTx, NodeCoordinator, NodeWatermarkSummary,
   SnapshotPublishAck, SummaryRx, SummaryTx,
 };
-use core_loop::{infra_core, sql_core};
+use core_loop::{
+  infra_core, merge_core_outcome, pick_root_failure, sql_core, wait_infra_usage_flushed,
+};
 use usage_batch::{UsageBatchMuxRx, handoff_one, spsc_batch_mux_slots, spsc_mux_slots};
 
 use crate::{
@@ -208,6 +210,8 @@ struct SqlChannel<'a> {
   done: DoneTx,
   /// Shutdown receiver observed by the core's background advisory renewal.
   stop: &'a StopRx,
+  /// Broadcast receiver closed by Infra after `collector.flush` completes.
+  infra_flushed: &'a StopRx,
   /// Whether SQL core startup should seed the default org/db/role catalog.
   seed: bool,
 }
@@ -222,6 +226,8 @@ struct InfraInput<'a> {
   usage_batch_recv: &'a UsageBatchMuxRx,
   report_recv: &'a ReportRecvRx,
   done_mux: DoneMux,
+  /// Broadcast close handle released after `collector.flush` finishes.
+  infra_flushed_tx: Option<CloseHandle<mpmc::Null>>,
   origin_wake: &'a PlatWake,
   origin_state: &'a CoreState,
 }
@@ -378,13 +384,48 @@ where
   Fut: Future<Output = CoreResult<(), String>>,
 {
   let (topo, cpu_li, io_cfg, seed) = plan;
-  run_topology_with_mode::<B, S, Boot, Bf, W, Fut>(
+  run_topology_with_mode::<B, S, Boot, Bf, W, Fut, NoopPostStop, _>(
     cfg,
     (TopoRunMode::Resolved { topo, cpu_li }, io_cfg, seed),
     runtime,
     stop,
     source,
-    worker,
+    (worker, None),
+  )
+}
+
+/// Boots the pinned topology over a pre-resolved `(topo, cpu_li)` plan with a per-core post-flush backend shutdown hook.
+///
+/// # Errors
+///
+/// Returns a configuration, CPU pinning, engine, watcher, worker, or backend shutdown failure.
+pub fn run_topology_with_resolved_io_seeded_with_stop<B, S, Boot, Bf, W, Fut, PostStop, Pfut>(
+  cfg: AnyDbConfig,
+  plan: (&PlatTopo, &[CpuInfo], CoreIoCtxCfg, bool),
+  runtime: TopologyRuntime<'_, Boot>,
+  stop: &StopRx,
+  source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  hooks: (W, PostStop),
+) -> Result<Vec<CoreBoot>>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B>,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = CoreResult<(), String>>,
+  PostStop: Fn(usize) -> Pfut + Sync,
+  Pfut: Future<Output = CoreResult<(), String>>,
+{
+  let (topo, cpu_li, io_cfg, seed) = plan;
+  let (worker, post_flush_stop) = hooks;
+  run_topology_with_mode::<B, S, Boot, Bf, W, Fut, PostStop, Pfut>(
+    cfg,
+    (TopoRunMode::Resolved { topo, cpu_li }, io_cfg, seed),
+    runtime,
+    stop,
+    source,
+    (worker, Some(&post_flush_stop)),
   )
 }
 
@@ -478,23 +519,28 @@ where
       "the N + 1 topology needs one Infra and at least one SQL core",
     ))));
   }
-  run_topology_with_mode::<B, S, Boot, Bf, W, Fut>(
+  run_topology_with_mode::<B, S, Boot, Bf, W, Fut, NoopPostStop, _>(
     cfg.into_inner(),
     (TopoRunMode::Unpinned { core_cnt }, io_cfg, seed),
     runtime,
     stop,
     source,
-    worker,
+    (worker, None),
   )
 }
 
-fn run_topology_with_mode<B, S, Boot, Bf, W, Fut>(
+/// Boots the `N + 1` topology without hard CPU pinning and runs a per-core post-flush backend shutdown hook.
+///
+/// # Errors
+///
+/// Returns a configuration, engine, watcher, worker, or backend shutdown failure.
+pub fn run_topology_unpinned_with_boot_io_seeded_with_stop<B, S, Boot, Bf, W, Fut, PostStop, Pfut>(
   cfg: AnyDbConfig,
-  mode_io: (TopoRunMode<'_>, CoreIoCtxCfg, bool),
+  io_seed: (CoreIoCtxCfg, bool),
   runtime: TopologyRuntime<'_, Boot>,
   stop: &StopRx,
   source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
-  worker: W,
+  hooks: (W, PostStop),
 ) -> Result<Vec<CoreBoot>>
 where
   B: KvStore + Clone + 'static,
@@ -503,7 +549,49 @@ where
   Bf: Future<Output = Result<EngineCtx<B>>>,
   W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
+  PostStop: Fn(usize) -> Pfut + Sync,
+  Pfut: Future<Output = CoreResult<(), String>>,
 {
+  let (io_cfg, seed) = io_seed;
+  let cfg = cfg.validate()?;
+  let core_cnt = cfg.core_cnt();
+  if core_cnt < 2 {
+    return Err(Error::Runtime(Box::new(String::from(
+      "the N + 1 topology needs one Infra and at least one SQL core",
+    ))));
+  }
+  let (worker, post_flush_stop) = hooks;
+  run_topology_with_mode::<B, S, Boot, Bf, W, Fut, PostStop, Pfut>(
+    cfg.into_inner(),
+    (TopoRunMode::Unpinned { core_cnt }, io_cfg, seed),
+    runtime,
+    stop,
+    source,
+    (worker, Some(&post_flush_stop)),
+  )
+}
+
+type NoopPostStop = fn(usize) -> Ready<CoreResult<(), String>>;
+
+fn run_topology_with_mode<B, S, Boot, Bf, W, Fut, PostStop, Pfut>(
+  cfg: AnyDbConfig,
+  mode_io: (TopoRunMode<'_>, CoreIoCtxCfg, bool),
+  runtime: TopologyRuntime<'_, Boot>,
+  stop: &StopRx,
+  source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  hooks: (W, Option<&PostStop>),
+) -> Result<Vec<CoreBoot>>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B>,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = CoreResult<(), String>>,
+  PostStop: Fn(usize) -> Pfut + Sync,
+  Pfut: Future<Output = CoreResult<(), String>>,
+{
+  let (worker, post_flush_stop) = hooks;
   let (mode, io_cfg, seed) = mode_io;
   let (core_cnt, require_pin) = match &mode {
     TopoRunMode::Resolved { cpu_li, .. } => (cpu_li.len(), true),
@@ -523,6 +611,8 @@ where
   let report_recv_rx = handoff_one(report_rx, "node report receiver routing failed")?;
   let (wake_mux_rx, wake_slot_li) = spsc_mux_slots::<WakePair>(worker_cnt, "wake")?;
   let (done_mux_rx, done_slot_li) = spsc_mux_slots::<()>(worker_cnt, "done")?;
+  let (infra_flushed_tx, infra_flushed_rx) = mpmc::null_async();
+  let infra_flushed_slot = handoff_one(infra_flushed_tx, "infra flushed routing failed")?;
   let (usage_batch_mux_rx, usage_batch_slot_li) =
     spsc_batch_mux_slots(worker_cnt, LOCAL_USAGE_BATCH_RING_CAP, "usage_batch")?;
   let sql_poll_mode = sql_poll_mode_from_env();
@@ -553,12 +643,19 @@ where
     let usage_batch_mux_rx = &usage_batch_mux_rx;
     let usage_batch_slot_li = &usage_batch_slot_li;
     let report_recv_rx = &report_recv_rx;
+    let infra_flushed_slot = &infra_flushed_slot;
+    let infra_flushed_rx = &infra_flushed_rx;
     async move {
       let core_pinned = pin_verify(ctx.cpu.id);
       let role = if ctx.core_idx == 0 {
         CoreRole::Infra
       } else {
         CoreRole::Sql
+      };
+      let mut infra_flushed_tx = if role == CoreRole::Infra {
+        infra_flushed_slot.try_recv().ok()
+      } else {
+        None
       };
       let boot = CoreBoot {
         core_idx: ctx.core_idx,
@@ -567,6 +664,7 @@ where
         role,
       };
       if require_pin && !core_pinned {
+        drop(infra_flushed_tx.take());
         return (
           boot,
           Err(format!(
@@ -595,12 +693,21 @@ where
               usage_batch_recv: usage_batch_mux_rx,
               report_recv: report_recv_rx,
               done_mux,
+              infra_flushed_tx: infra_flushed_tx.take(),
               origin_wake: &origin_wake,
               origin_state: &origin_state,
             };
-            pinned(|| infra_core::<B, S, _, _>(cfg, &mut input, boot_engine)).await
+            pinned(|| infra_core::<B, S, _, _, _, _>(cfg, &mut input, boot_engine, post_flush_stop))
+              .await
           }
-          (Err(err), _) | (_, Err(err)) => Err(err),
+          (Err(err), _) | (_, Err(err)) => {
+            drop(infra_flushed_tx.take());
+            let post_res = match post_flush_stop {
+              Some(hook) => pinned(|| hook(0)).await,
+              None => Ok(()),
+            };
+            merge_core_outcome(Err(err), post_res)
+          }
         }
       } else {
         let slot_idx = ctx.core_idx.saturating_sub(1);
@@ -623,6 +730,7 @@ where
               wake,
               done,
               stop,
+              infra_flushed: infra_flushed_rx,
               seed,
             };
             pinned(|| {
@@ -630,14 +738,21 @@ where
                 cfg,
                 runtime.plugin_set,
                 &ctx,
-                worker,
+                (worker, post_flush_stop),
                 &mut channel,
                 boot_engine,
               )
             })
             .await
           }
-          (Err(err), _) | (_, Err(err)) => Err(err),
+          (Err(err), _) | (_, Err(err)) => {
+            wait_infra_usage_flushed(ctx.core_idx, infra_flushed_rx).await;
+            let post_res = match post_flush_stop {
+              Some(hook) => pinned(|| hook(ctx.core_idx)).await,
+              None => Ok(()),
+            };
+            merge_core_outcome(Err(err), post_res)
+          }
         }
       };
       (boot, outcome)
@@ -659,49 +774,4 @@ where
     Some(err) => Err(Error::Runtime(Box::new(err))),
     None => Ok(boot_li),
   }
-}
-
-fn is_infra_symptom(err: &str) -> bool {
-  err.contains("SQL worker did not report")
-    || err.contains("dropped its invalidation endpoint")
-    || err.contains("aborted on stop")
-}
-
-fn is_sql_symptom(err: &str) -> bool {
-  err.contains("Infra core closed")
-    || err.contains("Infra core did not publish")
-    || err.contains("aborted on stop")
-}
-
-fn failure_priority(role: CoreRole, err: &str) -> u8 {
-  match role {
-    CoreRole::Infra if !is_infra_symptom(err) => 0,
-    CoreRole::Sql if !is_sql_symptom(err) => 1,
-    CoreRole::Sql => 2,
-    CoreRole::Infra => 3,
-  }
-}
-
-/// One core boot record paired with its execution outcome.
-type CoreBootOutcome = (CoreBoot, CoreResult<(), String>);
-
-fn pick_root_failure(result: Vec<CoreBootOutcome>) -> (Vec<CoreBoot>, Option<String>) {
-  let mut boot_li = Vec::with_capacity(result.len());
-  let mut failure: Option<(u8, String)> = None;
-  for (boot, outcome) in result {
-    let role = boot.role;
-    let core_idx = boot.core_idx;
-    boot_li.push(boot);
-    if let Err(err) = outcome {
-      log::error!("anydb: {role:?} core {core_idx} failed: {err}");
-      let prio = failure_priority(role, &err);
-      if failure
-        .as_ref()
-        .is_none_or(|(best_prio, _)| prio < *best_prio)
-      {
-        failure = Some((prio, err));
-      }
-    }
-  }
-  (boot_li, failure.map(|(_, err)| err))
 }

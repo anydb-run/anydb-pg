@@ -124,8 +124,117 @@ async fn send_done(done: &mut DoneTx) {
   }
 }
 
-/// Runs one SQL worker core.
-pub(super) async fn sql_core<B, Boot, Bf, W, Fut>(
+/// Bounded wait for Infra core's final usage flush before tearing down worker backends.
+const INFRA_FLUSH_WAIT_TIMEOUT_MS: u64 = USAGE_FLUSH_TIMEOUT_MS * 3 + 2_000;
+
+/// One core boot record paired with its execution outcome.
+pub(super) type CoreBootOutcome = (CoreBoot, CoreResult<(), String>);
+
+fn is_infra_symptom(err: &str) -> bool {
+  err.contains("SQL worker did not report")
+    || err.contains("dropped its invalidation endpoint")
+    || err.contains("aborted on stop")
+}
+
+fn is_sql_symptom(err: &str) -> bool {
+  err.contains("Infra core closed")
+    || err.contains("Infra core did not publish")
+    || (err.contains("org cache interest ") && err.contains(" closed"))
+    || err.contains("aborted on stop")
+}
+
+fn failure_priority(role: CoreRole, err: &str) -> u8 {
+  match role {
+    CoreRole::Infra if !is_infra_symptom(err) => 0,
+    CoreRole::Sql if !is_sql_symptom(err) => 1,
+    CoreRole::Sql => 2,
+    CoreRole::Infra => 3,
+  }
+}
+
+/// Selects the highest-priority root failure across all topology cores.
+pub(super) fn pick_root_failure(result: Vec<CoreBootOutcome>) -> (Vec<CoreBoot>, Option<String>) {
+  let mut boot_li = Vec::with_capacity(result.len());
+  let mut failure: Option<(u8, String)> = None;
+  for (boot, outcome) in result {
+    let role = boot.role;
+    let core_idx = boot.core_idx;
+    boot_li.push(boot);
+    if let Err(err) = outcome {
+      log::error!("anydb: {role:?} core {core_idx} failed: {err}");
+      let prio = failure_priority(role, &err);
+      if failure
+        .as_ref()
+        .is_none_or(|(best_prio, _)| prio < *best_prio)
+      {
+        failure = Some((prio, err));
+      }
+    }
+  }
+  (boot_li, failure.map(|(_, err)| err))
+}
+
+/// Merges a core loop outcome with its post-flush backend shutdown outcome.
+pub(super) fn merge_core_outcome(
+  primary: CoreResult<(), String>,
+  post_flush: CoreResult<(), String>,
+) -> CoreResult<(), String> {
+  match (primary, post_flush) {
+    (Ok(()), Ok(())) => Ok(()),
+    (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+    (Err(primary_err), Err(post_err)) => {
+      log::error!("anydb: core post-flush backend shutdown also failed: {post_err}");
+      Err(primary_err)
+    }
+  }
+}
+
+/// Waits until Infra closes `infra_flushed` after `collector.flush` (or times out).
+pub(super) async fn wait_infra_usage_flushed(core_idx: usize, infra_flushed: &StopRx) {
+  match timeout(
+    Duration::from_millis(INFRA_FLUSH_WAIT_TIMEOUT_MS),
+    infra_flushed.recv(),
+  )
+  .await
+  {
+    Ok(_) => {}
+    Err(_) => {
+      log::warn!(
+        "anydb: SQL core {core_idx} timed out waiting for Infra usage flush; closing backend"
+      );
+    }
+  }
+}
+
+/// Runs one SQL worker core and waits for Infra's post-usage-flush signal before closing backends.
+pub(super) async fn sql_core<B, Boot, Bf, W, Fut, PostStop, Pfut>(
+  cfg: &AnyDbConfig,
+  plugin_set: &PluginSet,
+  ctx: &CoreCtx,
+  hooks: (&W, Option<&PostStop>),
+  channel: &mut SqlChannel<'_>,
+  boot: &Boot,
+) -> CoreResult<(), String>
+where
+  B: KvStore + Clone + 'static,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = CoreResult<(), String>>,
+  PostStop: Fn(usize) -> Pfut + Sync,
+  Pfut: Future<Output = CoreResult<(), String>>,
+{
+  let (worker, post_flush_stop) = hooks;
+  let outcome = run_sql_core_inner(cfg, plugin_set, ctx, worker, channel, boot).await;
+  wait_infra_usage_flushed(ctx.core_idx, channel.infra_flushed).await;
+  let post_outcome = match post_flush_stop {
+    Some(hook) => hook(ctx.core_idx).await,
+    None => Ok(()),
+  };
+  merge_core_outcome(outcome, post_outcome)
+}
+
+async fn run_sql_core_inner<B, Boot, Bf, W, Fut>(
   cfg: &AnyDbConfig,
   plugin_set: &PluginSet,
   ctx: &CoreCtx,
